@@ -104,11 +104,15 @@ class Fleet:
             raise Problem(404, "not_found")
         return d
 
-    def path_check(self, caller, op, ident):
+    def path_refusal(self, caller, op, ident):
         if op in ("deployment", "scan", "change"):
-            self.deployment(caller, ident)
+            try:
+                self.deployment(caller, ident)
+            except Problem as error:
+                return error
         if op in ("advisory", "exploit") and ident not in self.advisories:
-            raise Problem(404, "not_found")
+            return Problem(404, "not_found")
+        return None
 
     def scan(self, d, b):
         installed = {entry["package"]: entry["version"] for entry in b["packages"]}

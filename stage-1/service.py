@@ -56,7 +56,9 @@ def route(method, path):
     return None, None
 
 
-def attempt(fleet, op, ident, body, recorded_plan=None):
+def attempt(fleet, op, ident, body, recorded_plan=None, path_error=None):
+    if path_error is not None:
+        return path_error.status, path_error.body
     try:
         return fleet.mutate(op, ident, body, recorded_plan)
     except Problem as e:
@@ -104,9 +106,9 @@ class Service:
                     require(type(ident) is str)
                 else:
                     require(ident is None)
-                fleet.path_check(caller, op, ident)
+                path_error = fleet.path_refusal(caller, op, ident)
                 validate(op, body)
-                expected_status, expected = attempt(fleet, op, ident, body)
+                expected_status, expected = attempt(fleet, op, ident, body, path_error=path_error)
                 require(expected_status == status and encode(expected) == outcome, "Inconsistent journal outcome")
             elif status < 300:
                 plan = json.loads(outcome) if op == "plan" else None
@@ -175,8 +177,10 @@ class Service:
                     raise Problem(401, "unauthenticated")
                 raise Problem(404, "not_found")
             caller = f.authorize(bearer, ROLES[op])
-            f.path_check(caller, op, ident)
+            path_error = f.path_refusal(caller, op, ident)
             if method == "GET":
+                if path_error is not None:
+                    raise path_error
                 if op == "advisory":
                     result = {"advisory": f.advisories[ident].record.copy()}
                 elif op == "deployment":
@@ -187,13 +191,21 @@ class Service:
                     result = f.summary()
                 validate_read_body(raw)
                 return 200, result
-            body = decode(raw)
-            validate(op, body)
-            key = header_text(headers.get("Idempotency-Key", ""))
-            require(1 <= len(key) <= 200 and len(headers.get_all("Idempotency-Key")) == 1,
-                    "Expected one idempotency key of 1 to 200 characters")
+            # A missing resource still binds an unused key when the request is well formed.
+            try:
+                body = decode(raw)
+                validate(op, body)
+                key = header_text(headers.get("Idempotency-Key", ""))
+                require(1 <= len(key) <= 200 and len(headers.get_all("Idempotency-Key")) == 1,
+                        "Expected one idempotency key of 1 to 200 characters")
+            except Problem:
+                if path_error is not None:
+                    raise path_error
+                raise
             seq = self.keys.get((caller, key))
             if seq is not None:
+                if path_error is not None:
+                    raise path_error
                 row, = self.db.execute("SELECT entry FROM events WHERE seq=?", (seq,)).fetchone()
                 metadata, result = zlib.decompress(row).split(b"\n", 1)
                 _, _, old_op, old_id, old_body, status = json.loads(metadata)
@@ -203,7 +215,7 @@ class Service:
             # Readers share this lock. If commit fails after changing the projection, restart
             # from the durable log before making the projection visible to any caller.
             try:
-                status, result = attempt(f, op, ident, body)
+                status, result = attempt(f, op, ident, body, path_error=path_error)
                 payload = encode(result)
                 metadata = encode([caller, key, op, ident, body, status])
                 frame = zlib.compress(metadata + b"\n" + payload, 1)
