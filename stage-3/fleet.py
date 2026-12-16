@@ -106,6 +106,7 @@ class Deployment(DeploymentState):
     history: list = field(default_factory=list)
     since: int = 0
     shared_opened: bool = False
+    first_equal_inventory: dict | None = None
 
     def checkpoint(self, day):
         if self.since < day:
@@ -179,6 +180,8 @@ class Fleet:
                 a.record["ecosystem"] = "plain"
             for d in self.deployments.values():
                 d.packages = {("plain", name): v for name, v in d.packages.items()}
+                if d.first_equal_inventory is not None:
+                    d.first_equal_inventory = {("plain", n): v for n, v in d.first_equal_inventory.items()}
                 d.forecasts.clear()
                 d.wire_packages = None
             self.legacy = False
@@ -247,9 +250,12 @@ class Fleet:
         if installed == d.packages and display == d.scan_text:
             # Stage 2 grouped plans use scan discovery order even though reads
             # sort the inventory. Preserve an order-only replacement as well.
+            if d.first_equal_inventory is None:
+                d.first_equal_inventory = d.packages
             d.packages = installed
             d.last_scan_day = b["day"]
             return
+        d.first_equal_inventory = None
         d.wire_packages = None
         d.roots = None
         for name in (edits if changes else d.packages.keys() | installed.keys()):
@@ -268,6 +274,26 @@ class Fleet:
         d.packages = installed
         d.scan_text = display
         d.last_scan_day = b["day"]
+
+    def plan_upgrades(self, day, slots, revision):
+        if self.legacy:
+            return legacy_upgrades(self, day, slots)
+        # The first native Stage 3 policy kept the first scan's discovery order
+        # across equal inventories. A version or display-spelling change
+        # replaced that order with the one in the new scan.
+        restore = []
+        if self.stage == 3 and revision == 1:
+            for d in self.deployments.values():
+                if d.first_equal_inventory is not None:
+                    restore.append((d, d.packages))
+                    d.packages = d.first_equal_inventory
+        try:
+            if self.has_dependencies:
+                return dependent_upgrades(self, day, slots, revision=revision)
+            return choose_upgrades(self, day, slots)
+        finally:
+            for d, latest in restore:
+                d.packages = latest
 
     def mutate(self, op, ident, b, recorded_plan=None, caller=None, inventory=None, plan_revision=2):
         day = b["day"]
@@ -354,11 +380,7 @@ class Fleet:
                 raise Problem(409, "already_planned")
             result = recorded_plan
             if result is None:
-                plan = legacy_upgrades if self.legacy else choose_upgrades
-                if self.has_dependencies:
-                    upgrades = dependent_upgrades(self, day, b["slots"], revision=plan_revision)
-                else:
-                    upgrades = plan(self, day, b["slots"])
+                upgrades = self.plan_upgrades(day, b["slots"], plan_revision)
                 result = {"plan": {"day": day, "slots": b["slots"], "upgrades": upgrades}}
             self.planned.add(day)
             self.plan_slots.append(b["slots"])

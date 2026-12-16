@@ -74,6 +74,11 @@ class ScanOrderTest(unittest.TestCase):
         for i, order in enumerate(("ab", "ba", "ba")):
             send("/deployments/d/scans", {"day": 0, "packages": [{"package": name, "ecosystem": "wren",
                  "version": "1.0.1" if i == 2 and name == "a" else "1.0.0"} for name in order]}, "s", str(i))
+            if i:
+                earlier = source.fleet.plan_upgrades(0, 2, revision=1)
+                self.assertEqual([r["package"] for r in earlier], list("ab" if i == 1 else "ba"))
+                current = source.fleet.plan_upgrades(0, 2, revision=2)
+                self.assertEqual([r["package"] for r in current], list(order))
         body = {"day": 0, "slots": 2}
         result = send("/plans", body, "o", "p")
         self.assertEqual([r["package"] for r in json.loads(result)["plan"]["upgrades"]], ["b", "a"])
