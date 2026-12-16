@@ -153,7 +153,7 @@ class Service:
         path = unquote(url.path)
         if method == "GET" and path == "/health":
             validate_read_body(raw)
-            return 200, {"ready": True}
+            return 200, {"status": "ok", "ready": True}
         if method == "POST" and path == "/_test/import":
             self.restore(decode(raw))
             return 204, None

@@ -28,6 +28,12 @@ class ReadBodyTest(unittest.TestCase):
             headers["Authorization"] = "Bearer " + token
         return self.service.dispatch("GET", urlsplit(path), headers, body)
 
+    def test_health_readiness(self):
+        status, result = self.get("/health", b"", None)
+        self.assertEqual(status, 200)
+        self.assertEqual(result.get("status"), "ok")
+        self.assertIs(result.get("ready"), True)
+
     def test_empty_body_and_strict_shape(self):
         for path in ("/summary", "/deployments/d", "/advisories/a", "/exposures", "/health", "/_test/export"):
             for valid in (b"", b"{}"):
