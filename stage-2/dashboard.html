@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure · Operations</title>
+<style>
+:root{color-scheme:light;font:16px/1.5 Inter,system-ui,sans-serif;color:#182f32;background:#f1f4f1;--edge:#cad6cf;--ink:#173d3a;--muted:#506662}
+*{box-sizing:border-box}body{margin:0}header{background:var(--ink);color:white;border-bottom:4px solid #b5d282}.wrap{max-width:1200px;margin:0 auto;padding:0 clamp(16px,4vw,56px)}header .wrap{min-height:62px;display:flex;align-items:center;gap:12px}.mark{width:22px;height:22px;border:3px solid #c9e79b;border-radius:50%;position:relative}.mark:after{content:"";position:absolute;inset:4px;background:#c9e79b;border-radius:50%}header strong{font-size:19px;letter-spacing:-.5px}header span:last-child{margin-left:auto;color:#d5e4db;font-size:14px}
+main{padding-block:clamp(26px,5vw,60px)!important}h1,h2,p{margin:0}h1{font-size:clamp(32px,5vw,50px);line-height:1.1;letter-spacing:-.055em;font-weight:620}h2{font-size:22px;letter-spacing:-.035em}
+form{margin-top:24px;padding:20px;background:#fff;border:1px solid var(--edge);border-radius:9px;display:flex;gap:12px;align-items:end;flex-wrap:wrap}label{font-size:13px;font-weight:650;display:grid;gap:6px}form label{flex:1 1 220px}input,select,button{font:inherit}input,select{min-height:42px;border:1px solid #93a6a0;border-radius:5px;background:white;color:var(--ink);padding:7px 11px}button{border:1px solid var(--ink);background:var(--ink);color:white;min-height:42px;border-radius:5px;cursor:pointer;font-weight:650;font-size:14px;padding:8px 18px}button.secondary{background:white;color:var(--ink)}button:hover{filter:brightness(.94)}:focus-visible{outline:3px solid #a87821;outline-offset:2px}
+#message{margin-top:14px;color:#812c21;background:#fff3ee;border:1px solid #e4b3a4;padding:10px 16px;border-radius:5px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:1px;background:var(--edge);border:1px solid var(--edge);border-radius:9px;overflow:hidden;margin:26px 0}.stats div{background:#fff;padding:16px}.stats dt{font-size:12px;font-weight:650;color:var(--muted)}.stats dd{margin:6px 0 0;font-size:clamp(23px,3.5vw,34px);font-weight:620;letter-spacing:-.045em;line-height:1.1;overflow-wrap:anywhere}
+.panel{border:1px solid var(--edge);background:#fff;border-radius:9px;overflow:hidden}.toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:18px}.toolbar label{display:flex;align-items:center;gap:8px}.toolbar select{font-weight:500}
+.scroll{overflow:auto}#rows{min-height:1px}.row,.columns{min-width:670px;display:grid;grid-template-columns:1.35fr 1.35fr 1.2fr .65fr .75fr;gap:14px;align-items:center;padding:12px 18px}.row{border-top:1px solid #e1e8e3;font-size:14px}.row>span{overflow-wrap:anywhere}.columns{background:#edf3ed;font-size:12px;font-weight:650;color:var(--muted)}.identity{display:grid}.identity small{color:var(--muted)}.mono{font:13px/1.4 "IBM Plex Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}.state{justify-self:start;border-radius:4px;padding:2px 7px;background:#e4efe9;color:#21594a}.overdue{background:#fff0d0;color:#764d04}.exploited{background:#fde3df;color:#862f22}#empty{padding:18px;color:var(--muted)}[hidden]{display:none!important}
+</style>
+</head><body>
+<header><div class="wrap"><span class="mark" aria-hidden="true"></span><strong>Exposure</strong><span>Operations</span></div></header>
+<main class="wrap">
+<h1>Fleet overview</h1>
+<form id="access">
+<label>Operations token<input data-testid="dashboard-token" id="token" type="text" autocomplete="off" spellcheck="false"></label>
+<button data-testid="dashboard-open" type="submit">Open fleet</button>
+<button data-testid="dashboard-refresh" id="refresh" type="button" class="secondary">Refresh</button>
+</form>
+<p role="alert" data-testid="dashboard-error" id="message" hidden></p>
+<section id="fleet" aria-label="Fleet data" hidden>
+<dl class="stats">
+<div><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+<div><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+<div><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+<div><dt>Exploited open</dt><dd data-testid="summary-exploited-open"></dd></div>
+<div><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
+</dl>
+<section class="panel" aria-label="Open exposures">
+<div class="toolbar"><h2>Open exposures</h2><label>Ecosystem<select data-testid="exposures-ecosystem" id="ecosystem"><option value="">All ecosystems</option><option value="plain">plain</option><option value="wren">wren</option><option value="heron">heron</option><option value="crane">crane</option></select></label></div>
+<div class="scroll" role="table" aria-label="First 50 open exposures"><div class="columns" role="row"><span role="columnheader">Deployment / advisory</span><span role="columnheader">Package</span><span role="columnheader">Running version</span><span role="columnheader">Fix by day</span><span role="columnheader">State</span></div><div data-testid="exposures" id="rows" role="rowgroup"></div></div>
+<p id="empty" hidden>No open exposures match this selection.</p>
+</section></section></main>
+<script>
+const byId = id => document.getElementById(id);
+const token = byId("token"), filter = byId("ecosystem"), fleet = byId("fleet"), rows = byId("rows");
+const message = byId("message");
+let generation = 0, opened = false;
+
+function clearFleet() {
+  fleet.hidden = true;
+  rows.replaceChildren();
+  for (const cell of fleet.querySelectorAll("dd")) cell.textContent = "";
+}
+async function read(path, bearer) {
+  const header = Array.from(new TextEncoder().encode(bearer), byte => String.fromCharCode(byte)).join("");
+  const response = await fetch(path, {headers: {Authorization: "Bearer " + header}, cache: "no-store"});
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) throw Error("A valid operations token is required.");
+    throw Error("The fleet could not be loaded. Try refreshing.");
+  }
+  // The API uses exact decimal integers. Retain their digits before JS number conversion.
+  const text = await response.text();
+  return JSON.parse(text.replace(/"(?:\\.|[^"\\])*"|-?[0-9]+/g, item => item[0] === '"' ? item : '"' + item + '"'));
+}
+function rowFor(e) {
+  const id = "exposure-" + e.deployment_id + "/" + e.advisory_id;
+  const row = document.createElement("div");
+  row.className = "row"; row.setAttribute("role", "row"); row.id = row.dataset.testid = id;
+  const identity = document.createElement("span"); identity.className = "identity";
+  identity.setAttribute("role", "cell"); identity.textContent = e.deployment_id;
+  const advisory = document.createElement("small"); advisory.textContent = e.advisory_id;
+  identity.append(advisory); row.append(identity);
+  const state = e.exploited ? "exploited" : e.overdue ? "overdue" : "open";
+  for (const [key, value, cls] of [["package", e.ecosystem+" "+e.package,""], ["version",e.version,"mono"],
+                                  ["due",e.fix_by,"mono"], ["state",state,"state "+state]]) {
+    const cell = document.createElement("span");
+    cell.setAttribute("role","cell"); cell.id = cell.dataset.testid = id+"-"+key; cell.className=cls;
+    cell.textContent=value; row.append(cell);
+  }
+  return row;
+}
+async function load(opening) {
+  const mine = ++generation;
+  clearFleet(); message.hidden = true;
+  const bearer = token.value;
+  try {
+    if (!bearer) throw Error("Enter an operations token to open the fleet.");
+    const query = new URLSearchParams({limit:"50"});
+    if (filter.value) query.set("ecosystem",filter.value);
+    const [s, page] = await Promise.all([read("/summary",bearer),read("/exposures?"+query,bearer)]);
+    if (mine !== generation) return;
+    if (opening) opened = true;
+    if (!opened) return;
+    for (const [field,value] of Object.entries(s)) {
+      fleet.querySelector('[data-testid="summary-'+field.replaceAll("_","-")+'"]').textContent = value;
+    }
+    rows.replaceChildren(...page.exposures.map(rowFor));
+    byId("empty").hidden = page.exposures.length > 0;
+    fleet.hidden = false;
+  } catch (error) {
+    if (mine !== generation) return;
+    clearFleet(); message.textContent = error.message; message.hidden = false;
+  }
+}
+byId("access").addEventListener("submit", event => {event.preventDefault(); load(true);});
+byId("refresh").addEventListener("click", () => load(false));
+filter.addEventListener("change", () => load(false));
+token.addEventListener("input", () => {generation++; clearFleet(); message.hidden=true;});
+</script></body></html>
