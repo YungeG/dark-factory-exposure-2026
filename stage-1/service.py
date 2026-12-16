@@ -1,0 +1,287 @@
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+import struct
+import sys
+import threading
+import traceback
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from contract import Problem, decode, encode, fields, require, validate, validate_reset
+from fleet import Fleet
+from planner import validate_saved_plan
+
+
+ROLES = {
+    "release": ("feed",), "publish": ("feed",), "exploit": ("feed",),
+    "scan": ("scanner",), "change": ("ops",), "token": ("ops",), "plan": ("ops",),
+    "deployment": ("ops", "team"), "exposures": ("ops", "team"),
+    "advisory": ("ops",), "summary": ("ops",),
+}
+POSTS = {"releases": "release", "advisories": "publish", "tokens": "token", "plans": "plan"}
+CHILDREN = {("advisories", "exploited"): "exploit", ("deployments", "scans"): "scan",
+            ("deployments", "changes"): "change"}
+FORMAT = "exposure.stage-1.journal.v1"
+SIZE = struct.Struct(">I")
+
+
+def header_text(value):
+    # http.server exposes the original header octets through ISO-8859-1.
+    if value.isascii():
+        return value
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
+
+
+def route(method, path):
+    parts = path.split("/")[1:]
+    if method == "POST":
+        if len(parts) == 1 and parts[0] in POSTS:
+            return POSTS[parts[0]], None
+        if len(parts) == 3 and (parts[0], parts[2]) in CHILDREN:
+            return CHILDREN[parts[0], parts[2]], parts[1]
+    if method == "GET":
+        if len(parts) == 1 and parts[0] in ("summary", "exposures"):
+            return parts[0], None
+        if len(parts) == 2 and parts[0] in ("advisories", "deployments"):
+            return ("advisory" if parts[0] == "advisories" else "deployment"), parts[1]
+    return None, None
+
+
+def attempt(fleet, op, ident, body, recorded_plan=None):
+    try:
+        return fleet.mutate(op, ident, body, recorded_plan)
+    except Problem as e:
+        return e.status, e.body
+
+
+class Service:
+    def __init__(self, filename):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(filename, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, entry BLOB NOT NULL)")
+        frames = (entry for entry, in self.db.execute("SELECT entry FROM events ORDER BY seq"))
+        self.fleet, self.keys = self.rebuild(frames, verify=False)
+
+    @staticmethod
+    def rebuild(frames, verify):
+        fleet = Fleet()
+        keys = {}
+        for seq, frame in enumerate(frames, 1):
+            if verify:
+                decoder = zlib.decompressobj()
+                raw = decoder.decompress(frame)
+                require(decoder.eof and not decoder.unused_data)
+            else:
+                raw = zlib.decompress(frame)
+            metadata, separator, outcome = raw.partition(b"\n")
+            entry = json.loads(metadata)
+            require(type(entry) is list)
+            if seq == 1:
+                require(not separator and len(entry) == 2 and entry[0] == "reset")
+                if verify:
+                    validate_reset(entry[1])
+                fleet = Fleet(entry[1])
+                continue
+            caller, key, op, ident, body, status = entry
+            require(separator and type(status) is int)
+            if verify:
+                require(op in ROLES and caller in fleet.active and caller.split("/", 1)[0] in ROLES[op])
+                require(type(key) is str and 1 <= len(key) <= 200 and (caller, key) not in keys)
+                if op in ("scan", "change", "exploit"):
+                    require(type(ident) is str)
+                else:
+                    require(ident is None)
+                fleet.path_check(caller, op, ident)
+                validate(op, body)
+                plan = None
+                if op == "plan" and status == 201:
+                    plan = json.loads(outcome)
+                    validate_saved_plan(fleet, body, plan)
+                expected_status, expected = attempt(fleet, op, ident, body, plan)
+                require(expected_status == status and encode(expected) == outcome, "Inconsistent journal outcome")
+            elif status < 300:
+                plan = json.loads(outcome) if op == "plan" else None
+                attempt(fleet, op, ident, body, plan)
+            keys[caller, key] = seq
+        return fleet, keys
+
+    def export(self):
+        buffer = bytearray()
+        for entry, in self.db.execute("SELECT entry FROM events ORDER BY seq"):
+            buffer.extend(SIZE.pack(len(entry)))
+            buffer.extend(entry)
+        return {"format": FORMAT, "journal": base64.b64encode(buffer).decode("ascii"),
+                "sha256": hashlib.sha256(buffer).hexdigest()}
+
+    def restore(self, doc):
+        fields(doc, ("format", "journal", "sha256"))
+        require(doc["format"] == FORMAT and type(doc["journal"]) is str and type(doc["sha256"]) is str)
+        try:
+            raw = base64.b64decode(doc["journal"], validate=True)
+            require(hmac.compare_digest(hashlib.sha256(raw).hexdigest(), doc["sha256"]))
+            frames = []
+            offset = 0
+            while offset < len(raw):
+                length, = SIZE.unpack_from(raw, offset)
+                offset += SIZE.size
+                require(0 < length <= len(raw) - offset)
+                frames.append(raw[offset:offset + length])
+                offset += length
+            fleet, keys = self.rebuild(frames, verify=True)
+        except (Problem, ValueError, TypeError, KeyError, IndexError, OverflowError, AttributeError,
+                zlib.error, binascii.Error, struct.error, RecursionError):
+            raise Problem(422, "validation_failed", "Invalid exposure journal") from None
+        with self.lock:
+            self.replace(frames, fleet, keys)
+
+    def replace(self, frames, fleet, keys):
+        with self.db:
+            self.db.execute("DELETE FROM events")
+            self.db.executemany("INSERT INTO events(entry) VALUES (?)", ((frame,) for frame in frames))
+        self.fleet, self.keys = fleet, keys
+
+    def dispatch(self, method, url, headers, raw):
+        path = unquote(url.path)
+        if method == "GET" and path == "/health":
+            return 200, {"ready": True}
+        if method == "POST" and path == "/_test/import":
+            self.restore(decode(raw))
+            return 204, None
+        with self.lock:
+            if method == "POST" and path == "/_test/reset":
+                body = decode(raw)
+                validate_reset(body)
+                self.replace([zlib.compress(encode(["reset", body]), 1)], Fleet(body), {})
+                return 204, None
+            if method == "GET" and path == "/_test/export":
+                return 200, self.export()
+            op, ident = route(method, path)
+            auth = header_text(headers.get("Authorization", ""))
+            bearer = auth[7:] if auth[:7].lower() == "bearer " else None
+            f = self.fleet
+            if op is None:
+                if not path.startswith("/_test/") and f.tokens.get(bearer) is None:
+                    raise Problem(401, "unauthenticated")
+                raise Problem(404, "not_found")
+            caller = f.authorize(bearer, ROLES[op])
+            f.path_check(caller, op, ident)
+            if method == "GET":
+                if op == "advisory":
+                    return 200, {"advisory": f.advisories[ident].record.copy()}
+                if op == "deployment":
+                    return 200, {"deployment": f.deployments[ident].record()}
+                if op == "exposures":
+                    return 200, f.exposures(caller, parse_qs(url.query, keep_blank_values=True))
+                return 200, f.summary()
+            body = decode(raw)
+            validate(op, body)
+            key = header_text(headers.get("Idempotency-Key", ""))
+            require(1 <= len(key) <= 200 and len(headers.get_all("Idempotency-Key")) == 1,
+                    "Expected one idempotency key of 1 to 200 characters")
+            seq = self.keys.get((caller, key))
+            if seq is not None:
+                row, = self.db.execute("SELECT entry FROM events WHERE seq=?", (seq,)).fetchone()
+                metadata, result = zlib.decompress(row).split(b"\n", 1)
+                _, _, old_op, old_id, old_body, status = json.loads(metadata)
+                if (op, ident, body) != (old_op, old_id, old_body):
+                    raise Problem(409, "idempotency_key_reuse")
+                return status, result
+            # Readers share this lock. If commit fails after changing the projection, restart
+            # from the durable log before making the projection visible to any caller.
+            try:
+                status, result = attempt(f, op, ident, body)
+                payload = encode(result)
+                metadata = encode([caller, key, op, ident, body, status])
+                frame = zlib.compress(metadata + b"\n" + payload, 1)
+                with self.db:
+                    seq = self.db.execute("INSERT INTO events(entry) VALUES (?)", (frame,)).lastrowid
+                self.keys[caller, key] = seq
+                return status, payload
+            except BaseException:
+                traceback.print_exc()
+                os._exit(1)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def body(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            chunks = bytearray()
+            while True:
+                line = self.rfile.readline(8192)
+                size = int(line.split(b";", 1)[0].strip(), 16)
+                if size < 0:
+                    raise ValueError()
+                if size == 0:
+                    while self.rfile.readline(8192) not in (b"\r\n", b""):
+                        pass
+                    return bytes(chunks)
+                chunk = self.rfile.read(size)
+                if len(chunk) != size or self.rfile.read(2) != b"\r\n":
+                    raise ValueError()
+                chunks.extend(chunk)
+        size = int(self.headers.get("Content-Length", "0"))
+        if size < 0:
+            raise ValueError()
+        return self.rfile.read(size)
+
+    def serve(self):
+        try:
+            try:
+                raw = self.body()
+            except ValueError:
+                self.close_connection = True
+                raw = b""
+            status, result = self.server.service.dispatch(self.command, urlsplit(self.path), self.headers, raw)
+        except Problem as e:
+            status, result = e.status, e.body
+        except Exception:
+            traceback.print_exc()
+            status, result = 500, {"error": {"code": "internal_error", "message": "Internal error"}}
+        if isinstance(result, bytes):
+            payload = result
+        else:
+            payload = encode(result) if result is not None else b""
+        try:
+            self.send_response(status)
+            if payload:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if payload:
+                self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    do_GET = do_POST = serve
+
+    def log_message(self, *args):
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+if __name__ == "__main__":
+    sys.set_int_max_str_digits(0)
+    data = Path(os.environ.get("DATA_DIR", "/data"))
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    service = Service(data / "exposure.sqlite3")
+    server = Server(("0.0.0.0", int(os.environ.get("PORT", 8080))), Handler)
+    server.service = service
+    server.serve_forever()
