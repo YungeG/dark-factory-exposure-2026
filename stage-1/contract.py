@@ -23,6 +23,7 @@ def unique_object(pairs):
 
 
 def decode(data):
+    require(data is not None, "Malformed body framing")
     def nonfinite(_):
         raise ValueError()
     try:
@@ -48,6 +49,11 @@ def fields(value, required, optional=()):
     must, allowed = field_sets(required, optional)
     require(type(value) is dict and must <= value.keys() <= allowed,
             "Missing or unknown field")
+
+
+def validate_read_body(raw):
+    if raw != b"":
+        fields(decode(raw), ())
 
 
 def integer(value, low, high=None):

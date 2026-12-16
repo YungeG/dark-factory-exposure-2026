@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from contract import Problem, decode, encode, fields, require, validate, validate_reset
+from contract import Problem, decode, encode, fields, require, validate, validate_read_body, validate_reset
 from fleet import Fleet
 
 
@@ -152,6 +152,7 @@ class Service:
     def dispatch(self, method, url, headers, raw):
         path = unquote(url.path)
         if method == "GET" and path == "/health":
+            validate_read_body(raw)
             return 200, {"ready": True}
         if method == "POST" and path == "/_test/import":
             self.restore(decode(raw))
@@ -163,6 +164,7 @@ class Service:
                 self.replace([zlib.compress(encode(["reset", body]), 1)], Fleet(body), {})
                 return 204, None
             if method == "GET" and path == "/_test/export":
+                validate_read_body(raw)
                 return 200, self.export()
             op, ident = route(method, path)
             auth = header_text(headers.get("Authorization", ""))
@@ -176,12 +178,15 @@ class Service:
             f.path_check(caller, op, ident)
             if method == "GET":
                 if op == "advisory":
-                    return 200, {"advisory": f.advisories[ident].record.copy()}
-                if op == "deployment":
-                    return 200, {"deployment": f.deployments[ident].record()}
-                if op == "exposures":
-                    return 200, f.exposures(caller, parse_qs(url.query, keep_blank_values=True))
-                return 200, f.summary()
+                    result = {"advisory": f.advisories[ident].record.copy()}
+                elif op == "deployment":
+                    result = {"deployment": f.deployments[ident].record()}
+                elif op == "exposures":
+                    result = f.exposures(caller, parse_qs(url.query, keep_blank_values=True))
+                else:
+                    result = f.summary()
+                validate_read_body(raw)
+                return 200, result
             body = decode(raw)
             validate(op, body)
             key = header_text(headers.get("Idempotency-Key", ""))
@@ -234,7 +239,10 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", "0"))
         if size < 0:
             raise ValueError()
-        return self.rfile.read(size)
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            raise ValueError()
+        return raw
 
     def serve(self):
         try:
@@ -242,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = self.body()
             except ValueError:
                 self.close_connection = True
-                raw = b""
+                raw = None
             status, result = self.server.service.dispatch(self.command, urlsplit(self.path), self.headers, raw)
         except Problem as e:
             status, result = e.status, e.body
