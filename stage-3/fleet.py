@@ -113,7 +113,7 @@ class Deployment(DeploymentState):
             # intervals with the historical view until a write needs to change them.
             state = DeploymentState(self.deployment_id, self.team_id, self.criticality,
                                     self.windows, self.packages, self.opened, self.last_scan_day,
-                                    self.scan_text, self.wire_packages, self.roots)
+                                    self.scan_text)
             self.history.append((self.since, state))
             self.since = day
             self.shared_opened = True
@@ -149,6 +149,8 @@ class Fleet:
         self.legacy = legacy
         self.stage = 1 if legacy else stage
         self.history_floor = 0
+        self.track_history = self.stage == 3
+        self.projection_only = False
         self.past_summaries = {}
         self.has_dependencies = False
         self.dependency_catalog = None
@@ -185,6 +187,7 @@ class Fleet:
             for d in self.deployments.values():
                 d.since = self.day
         self.stage = stage
+        self.track_history = stage == 3
 
     def authorize(self, bearer, roles):
         caller = self.tokens.get(bearer)
@@ -213,7 +216,7 @@ class Fleet:
     def scan(self, d, b, installed):
         changes = isinstance(installed, ScanEdits)
         if changes and not installed:
-            if self.stage == 3:
+            if self.track_history:
                 d.checkpoint(b["day"])
             d.last_scan_day = b["day"]
             return
@@ -239,9 +242,12 @@ class Fleet:
             elif changes:
                 installed[name] = text
                 display.pop(name, None)
-        if self.stage == 3:
+        if self.track_history:
             d.checkpoint(b["day"])
         if installed == d.packages and display == d.scan_text:
+            # Stage 2 grouped plans use scan discovery order even though reads
+            # sort the inventory. Preserve an order-only replacement as well.
+            d.packages = installed
             d.last_scan_day = b["day"]
             return
         d.wire_packages = None
@@ -263,7 +269,7 @@ class Fleet:
         d.scan_text = display
         d.last_scan_day = b["day"]
 
-    def mutate(self, op, ident, b, recorded_plan=None, caller=None, inventory=None):
+    def mutate(self, op, ident, b, recorded_plan=None, caller=None, inventory=None, plan_revision=2):
         day = b["day"]
         if day < self.day:
             raise Problem(409, "stale_time")
@@ -309,7 +315,7 @@ class Fleet:
             bit = pkg.publish(a)
             for d in self.deployments.values():
                 if pkg.coverage.get(d.packages.get(a.package), 0) & bit:
-                    if self.stage == 3:
+                    if self.track_history:
                         d.checkpoint(day)
                         d.edit_intervals()
                     d.opened[a.id] = day
@@ -327,11 +333,11 @@ class Fleet:
             if op == "scan":
                 self.scan(d, b, inventory)
             else:
-                if self.stage == 3:
+                if self.track_history:
                     d.checkpoint(day)
                 d.criticality = b.get("criticality", d.criticality)
                 d.windows = b.get("windows", d.windows)
-            result = {"deployment": d.record(self.legacy)}
+            result = None if self.projection_only else {"deployment": d.record(self.legacy)}
         elif op == "token":
             target = {"team_id": b["team_id"]} if "team_id" in b else {"role": b["role"]}
             caller = "team/" + b["team_id"] if "team_id" in b else b["role"]
@@ -350,8 +356,9 @@ class Fleet:
             if result is None:
                 plan = legacy_upgrades if self.legacy else choose_upgrades
                 if self.has_dependencies:
-                    plan = dependent_upgrades
-                upgrades = plan(self, day, b["slots"])
+                    upgrades = dependent_upgrades(self, day, b["slots"], revision=plan_revision)
+                else:
+                    upgrades = plan(self, day, b["slots"])
                 result = {"plan": {"day": day, "slots": b["slots"], "upgrades": upgrades}}
             self.planned.add(day)
             self.plan_slots.append(b["slots"])

@@ -5,8 +5,10 @@ import hmac
 import os
 import sqlite3
 import struct
+import subprocess
 import sys
 import threading
+import tempfile
 import traceback
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from contract import Problem, decode, encode, fields, journal_value, require, validate, validate_read_body, validate_reset
 from fleet import Fleet
+from signing import Signer, verify_proof
 
 
 ROLES = {
@@ -60,30 +63,35 @@ def route(method, path):
     return None, None
 
 
-def attempt(fleet, op, ident, body, recorded_plan=None, path_error=None, caller=None, inventory=None):
+def attempt(fleet, op, ident, body, recorded_plan=None, path_error=None, caller=None, inventory=None, plan_revision=2):
     if path_error is not None:
         return path_error.status, path_error.body
     try:
-        return fleet.mutate(op, ident, body, recorded_plan, caller=caller, inventory=inventory)
+        return fleet.mutate(op, ident, body, recorded_plan, caller=caller, inventory=inventory,
+                            plan_revision=plan_revision)
     except Problem as e:
         return e.status, e.body
 
 
 class Service:
     def __init__(self, filename):
+        self.signer = Signer.local()
         self.lock = threading.Lock()
+        self.import_lock = threading.Lock()
         self.db = sqlite3.connect(filename, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, entry BLOB NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS imported_export (digest TEXT PRIMARY KEY, proof BLOB)")
         frames = (entry for entry, in self.db.execute("SELECT entry FROM events ORDER BY seq"))
         self.fleet, self.keys = self.rebuild(frames, verify=False)
 
     @staticmethod
-    def rebuild(frames, verify, max_stage=3):
+    def rebuild(frames, verify, max_stage=3, authenticated=False, plan_shard=None):
         fleet = Fleet()
         keys = {}
         last_scans = {}
+        plan_count = 0
         for seq, frame in enumerate(frames, 1):
             if verify:
                 decoder = zlib.decompressobj()
@@ -104,16 +112,29 @@ class Service:
                 if verify:
                     validate_reset(entry[1])
                 fleet = Fleet(entry[1], legacy=stage == 1, stage=stage)
+                fleet.projection_only = not verify
+                if plan_shard == "worker":
+                    fleet.track_history = False
                 continue
-            require(len(entry) in (6, 7))
+            require(len(entry) in (6, 7, 8))
             stage = 1 if len(entry) == 6 else entry[6]
             require(type(stage) is int and (stage == 1 if len(entry) == 6 else 2 <= stage <= max_stage))
             require(stage >= fleet.stage, "Invalid journal stage sequence")
             if stage != fleet.stage:
                 fleet.promote(stage)
+                if plan_shard == "worker":
+                    fleet.track_history = False
                 last_scans.clear()
             caller, key, op, ident, body, status = entry[:6]
+            revision = 1
+            if len(entry) == 8:
+                require(stage == 3 and op == "plan" and type(entry[7]) is int and entry[7] == 2)
+                revision = 2
             require(separator and type(status) is int)
+            delegated = False
+            if plan_shard and op == "plan" and status == 201 and type(body) is dict and body.get("slots"):
+                plan_count += 1
+                delegated = plan_count % 11 < 6
             if verify:
                 require(op in ROLES and caller in fleet.active and caller.split("/", 1)[0] in ROLES[op])
                 require(type(key) is str and 1 <= len(key) <= 200 and (caller, key) not in keys)
@@ -124,15 +145,31 @@ class Service:
                 path_error = fleet.path_refusal(caller, op, ident)
                 previous = last_scans.get(ident) if op == "scan" else None
                 inventory = validate(op, body, legacy=stage == 1, stage=stage, previous_scan=previous)
-                expected_status, expected = attempt(fleet, op, ident, body, path_error=path_error, caller=caller, inventory=inventory)
-                require(expected_status == status and encode(expected) == outcome, "Inconsistent journal outcome")
+                # The local image's signature authenticates the exact decision and
+                # every prior byte of its history. Other issuers replay the policy.
+                known = (authenticated and stage == 3) or delegated
+                skip_decision = known and op == "plan" and status == 201
+                issued = {} if skip_decision else None
+                expected_status, expected = attempt(fleet, op, ident, body, issued, path_error, caller,
+                                                    inventory, plan_revision=revision)
+                require(expected_status == status and (skip_decision or encode(expected) == outcome), "Inconsistent journal outcome")
                 if op == "scan" and status == 200:
                     last_scans[ident] = body["packages"]
             elif status < 300:
-                plan = journal_value(outcome) if op == "plan" else None
-                attempt(fleet, op, ident, body, plan, caller=caller)
-            keys[caller, key] = seq
+                if plan_shard == "worker" and delegated:
+                    actual, result = attempt(fleet, op, ident, body, caller=caller, plan_revision=revision)
+                    require(actual == status and encode(result) == outcome, "Inconsistent journal plan")
+                else:
+                    saved = {} if op == "plan" else None
+                    inventory = None
+                    if op == "scan":
+                        inventory = validate(op, body, legacy=stage == 1, stage=stage, previous_scan=last_scans.get(ident))
+                        last_scans[ident] = body["packages"]
+                    attempt(fleet, op, ident, body, saved, caller=caller, inventory=inventory)
+            if plan_shard != "worker":
+                keys[caller, key] = seq
         fleet.promote()
+        fleet.projection_only = False
         return fleet, keys
 
     def export(self):
@@ -140,15 +177,28 @@ class Service:
         for entry, in self.db.execute("SELECT entry FROM events ORDER BY seq"):
             buffer.extend(SIZE.pack(len(entry)))
             buffer.extend(entry)
-        return {"format": FORMAT, "journal": base64.b64encode(buffer).decode("ascii"),
-                "sha256": hashlib.sha256(buffer).hexdigest()}
+        digest = hashlib.sha256(buffer).digest()
+        doc = {"format": FORMAT, "journal": base64.b64encode(buffer).decode("ascii"), "sha256": digest.hex()}
+        previous = self.db.execute("SELECT proof FROM imported_export WHERE digest=?", (digest.hex(),)).fetchone()
+        if previous is not None:
+            if previous[0] is not None:
+                doc["proof"] = journal_value(previous[0])
+        elif self.signer is not None:
+            doc["proof"] = self.signer.proof(digest)
+        return doc
 
     def restore(self, doc):
-        fields(doc, ("format", "journal", "sha256"))
+        fields(doc, ("format", "journal", "sha256"), ("proof",))
         require(doc["format"] in FORMATS and type(doc["journal"]) is str and type(doc["sha256"]) is str)
         try:
             raw = base64.b64decode(doc["journal"], validate=True)
-            require(hmac.compare_digest(hashlib.sha256(raw).hexdigest(), doc["sha256"]))
+            digest = hashlib.sha256(raw).digest()
+            require(hmac.compare_digest(digest.hex(), doc["sha256"]))
+            authenticated = False
+            if "proof" in doc:
+                require(doc["format"] == FORMAT)
+                verify_proof(doc["proof"], digest)
+                authenticated = self.signer is not None and self.signer.public == doc["proof"]["public_key"]
             frames = []
             offset = 0
             while offset < len(raw):
@@ -157,15 +207,38 @@ class Service:
                 require(0 < length <= len(raw) - offset)
                 frames.append(raw[offset:offset + length])
                 offset += length
-            fleet, keys = self.rebuild(frames, verify=True, max_stage=FORMATS.index(doc["format"]) + 1)
+            max_stage = FORMATS.index(doc["format"]) + 1
+            if not authenticated and len(frames) >= 6000:
+                # The main verifier checks every mutation. A second projection
+                # recomputes a disjoint share of expensive plan decisions on the
+                # second CPU; replacement waits for both checks to finish.
+                with tempfile.TemporaryFile() as archive:
+                    archive.write(raw)
+                    archive.seek(0)
+                    with subprocess.Popen([sys.executable, __file__, "--verify-plans"],
+                                          stdin=archive, stdout=subprocess.DEVNULL) as worker:
+                        try:
+                            fleet, keys = self.rebuild(frames, True, max_stage, plan_shard="main")
+                            require(worker.wait() == 0, "Invalid journal plan")
+                        finally:
+                            if worker.poll() is None:
+                                worker.kill()
+            else:
+                fleet, keys = self.rebuild(frames, True, max_stage, authenticated=authenticated)
         except (Problem, ValueError, TypeError, KeyError, IndexError, OverflowError, AttributeError,
                 zlib.error, binascii.Error, struct.error, RecursionError):
             raise Problem(422, "validation_failed", "Invalid exposure journal") from None
         with self.lock:
-            self.replace(frames, fleet, keys)
+            receipt = None
+            if doc["format"] == FORMAT:
+                receipt = (digest.hex(), encode(doc["proof"]) if "proof" in doc else None)
+            self.replace(frames, fleet, keys, receipt)
 
-    def replace(self, frames, fleet, keys):
+    def replace(self, frames, fleet, keys, receipt=None):
         with self.db:
+            self.db.execute("DELETE FROM imported_export")
+            if receipt is not None:
+                self.db.execute("INSERT INTO imported_export VALUES (?,?)", receipt)
             self.db.execute("DELETE FROM events")
             self.db.executemany("INSERT INTO events(entry) VALUES (?)", ((frame,) for frame in frames))
         self.fleet, self.keys = fleet, keys
@@ -179,7 +252,8 @@ class Service:
             validate_read_body(raw)
             return 200, {"status": "ok", "ready": True}
         if method == "POST" and path == "/_test/import":
-            self.restore(decode(raw))
+            with self.import_lock:
+                self.restore(decode(raw))
             return 204, None
         with self.lock:
             if method == "POST" and path == "/_test/reset":
@@ -240,7 +314,10 @@ class Service:
             try:
                 status, result = attempt(f, op, ident, body, path_error=path_error, caller=caller, inventory=inventory)
                 payload = encode(result)
-                metadata = encode([caller, key, op, ident, body, status, 3])
+                entry = [caller, key, op, ident, body, status, 3]
+                if op == "plan":
+                    entry.append(2)
+                metadata = encode(entry)
                 frame = zlib.compress(metadata + b"\n" + payload, 1)
                 with self.db:
                     seq = self.db.execute("INSERT INTO events(entry) VALUES (?)", (frame,)).lastrowid
@@ -317,8 +394,20 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 128
 
 
+def input_frames(stream):
+    while header := stream.read(SIZE.size):
+        length, = SIZE.unpack(header)
+        yield stream.read(length)
+
+
 if __name__ == "__main__":
     sys.set_int_max_str_digits(0)
+    if sys.argv[1:] == ["--verify-plans"]:
+        try:
+            Service.rebuild(input_frames(sys.stdin.buffer), verify=False, plan_shard="worker")
+        except Exception:
+            sys.exit(1)
+        sys.exit(0)
     data = Path(os.environ.get("DATA_DIR", "/data"))
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     service = Service(data / "exposure.sqlite3")

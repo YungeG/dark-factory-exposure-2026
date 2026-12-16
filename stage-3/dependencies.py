@@ -50,6 +50,7 @@ class Catalog:
     def __init__(self, packages):
         self.packages = packages
         self.incoming = defaultdict(set)
+        self.sources = {n for n, pkg in packages.items() if pkg.requirements}
         self.bounds = defaultdict(set)
         self.versions = {}
         self.locked = {}
@@ -314,7 +315,96 @@ class DeploymentSearch:
         return answer
 
 
-def dependent_upgrades(fleet, day, slots):
+def repair_allocation(fleet, catalog, day, slots, proposed):
+    """Retain legal parts of a large relaxed fleet allocation, then repair its gaps."""
+    paid = set()
+    chosen = {}
+    broken = []
+    templates = {}
+
+    def model(d, names):
+        inventory = {n: d.packages[n] for n in names}
+        view = SimpleNamespace(deployment_id=d.deployment_id, packages=inventory, opened=d.opened,
+                               criticality=d.criticality, windows=d.windows)
+        search = DeploymentSearch(view, catalog, day)
+        signature = tuple(inventory.items())
+        shared = templates.setdefault(signature, search)
+        search.domains = shared.domains
+        if names[0][0] == "plain":
+            search.solutions = shared.solutions
+        return search
+
+    # Most changes already form legal connected components. Inspect only
+    # installed packages that declare an edge in the release catalog.
+    for did, moves in proposed.items():
+        d = fleet.deployments[did]
+        conflicts = set()
+        for n in catalog.sources.intersection(d.packages):
+            pkg = fleet.packages[n]
+            for dest, bounds in pkg.requirements.get(moves.get(n, d.packages[n]), {}).items():
+                if n not in moves and dest not in moves:
+                    continue
+                version = moves.get(dest, d.packages.get(dest))
+                if version is None or not holds(fleet.packages[dest].numbers[version], bounds):
+                    conflicts.add(n)
+        current = chosen[did] = moves.copy()
+        if conflicts:
+            for names in catalog.split(d.packages):
+                if conflicts.intersection(names):
+                    removed = {n: current.pop(n) for n in names if n in current}
+                    broken.append((model(d, names), removed))
+        paid.update((did if n[0] == "plain" else "", n, t) for n, t in current.items())
+
+    def buy(search, name, target):
+        bundle = search.complete(name, target, paid, slots - len(paid))
+        if bundle is None:
+            return False
+        search.chosen.update(bundle)
+        chosen.setdefault(search.d.deployment_id, {}).update(bundle)
+        paid.update(search.group(n, t) for n, t in bundle.items())
+        return True
+
+    for search, moves in broken:
+        for name, target in moves.items():
+            if name not in search.chosen:
+                buy(search, name, target)
+    # Resolve any remaining slack. Generate candidates lazily: a large plan
+    # commonly needs just one more closure after a partial component is removed.
+    while broken and len(paid) < slots:
+        changed = False
+        for did, d in fleet.deployments.items():
+            if day % 7 not in d.windows or d.frozen_until(day) is not None or not d.opened:
+                continue
+            fixed = chosen.get(did, {})
+            for names in catalog.split(d.packages):
+                if len(paid) == slots:
+                    break
+                search = None
+                for name in names:
+                    if name in fixed or len(paid) == slots:
+                        continue
+                    pkg = fleet.packages[name]
+                    old = d.packages[name]
+                    exposed = pkg.coverage[old]
+                    if not exposed:
+                        continue
+                    if search is None:
+                        search = model(d, names)
+                        search.chosen.update((n, fixed[n]) for n in names if n in fixed)
+                    for target in search.domain(name):
+                        if exposed & ~pkg.coverage[target] and buy(search, name, target):
+                            fixed = chosen[did]
+                            changed = True
+                            break
+            if len(paid) == slots:
+                break
+        if not changed:
+            break
+    return [{"deployment_id": did, "ecosystem": n[0], "package": n[1], "version": t}
+            for did, choices in chosen.items() for n, t in choices.items()]
+
+
+def dependent_upgrades(fleet, day, slots, revision=2):
     if slots == 0:
         return []
     proposal = choose_upgrades(fleet, day, slots)
@@ -326,8 +416,14 @@ def dependent_upgrades(fleet, day, slots):
     catalog = fleet.dependency_catalog
     if catalog is None:
         catalog = fleet.dependency_catalog = Catalog(fleet.packages)
-    if all(all(not catalog.adjacent[name].intersection(fleet.deployments[did].packages) for name in chosen)
-           and compatible(fleet, fleet.deployments[did], chosen) for did, chosen in assignments.items()):
+    # A large Cartesian product calls for repairing the relaxed allocation in
+    # place. Both strategies search all admissible completions when slots remain.
+    choices = sum(len(fleet.packages[n].numbers) for d in fleet.deployments.values() for n in d.packages)
+    if revision >= 2 and choices > 30_000:
+        return repair_allocation(fleet, catalog, day, slots, assignments)
+    if all((revision >= 2 or all(not catalog.adjacent[n].intersection(fleet.deployments[did].packages)
+                                 for n in chosen)) and compatible(fleet, fleet.deployments[did], chosen)
+           for did, chosen in assignments.items()):
         return proposal
     # Components cannot constrain one another. Identical non-plain components
     # share every target slot and can be planned together at their combined weight.

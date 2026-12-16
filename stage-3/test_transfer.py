@@ -1,3 +1,4 @@
+import secrets
 import unittest
 from email.message import Message
 from unittest.mock import patch
@@ -5,12 +6,15 @@ from urllib.parse import urlsplit
 
 from contract import Problem, encode
 from service import Service
+from signing import Signer
 
 
 class TransferTest(unittest.TestCase):
     def test_import_requires_the_plan_issued_for_its_history(self):
         source = Service(":memory:")
         destination = Service(":memory:")
+        source.signer = Signer(secrets.token_bytes(32))
+        destination.signer = Signer(secrets.token_bytes(32))
         self.addCleanup(source.db.close)
         self.addCleanup(destination.db.close)
 
@@ -36,10 +40,47 @@ class TransferTest(unittest.TestCase):
             post(source, "/plans", {"slots": 1, "day": 0}, "o", "plan")
         post(destination, "/_test/reset", dict(reset, ops_token="other-ops"))
         before = destination.export()
-        with self.assertRaises(Problem) as rejection:
-            post(destination, "/_test/import", source.export())
-        self.assertEqual((rejection.exception.status, rejection.exception.code), (422, "validation_failed"))
-        self.assertEqual(destination.export(), before)
+        foreign = source.export()
+        unsigned = {k: v for k, v in foreign.items() if k != "proof"}
+        damaged = dict(foreign, proof={**foreign["proof"], "signature": "00" * 64})
+        for archive in (unsigned, foreign, damaged):
+            with self.assertRaises(Problem) as rejection:
+                post(destination, "/_test/import", archive)
+            self.assertEqual((rejection.exception.status, rejection.exception.code), (422, "validation_failed"))
+            self.assertEqual(destination.export(), before)
+
+
+class ScanOrderTest(unittest.TestCase):
+    def test_order_only_scan_and_incremental_change_keep_plan_order(self):
+        import json
+        from test_retries import call
+        source, target = Service(":memory:"), Service(":memory:")
+        self.addCleanup(source.db.close)
+        self.addCleanup(target.db.close)
+        reset = {"teams": [{"team_id": "t", "token": "team"}], "feed_token": "f",
+                 "scanner_token": "s", "ops_token": "o", "deployments": [
+                     {"deployment_id": "d", "team_id": "t", "criticality": 1, "windows": [0]}]}
+        call(source, "POST", "/_test/reset", encode(reset))
+        def send(path, body, token, key):
+            status, data = call(source, "POST", path, encode(body), token, key)
+            self.assertLess(status, 300)
+            return data
+        for name in ("a", "b"):
+            for version in ("1.0.0", "1.0.1", "2.0.0"):
+                send("/releases", {"package": name, "ecosystem": "wren", "version": version, "day": 0},
+                     "f", name + version)
+            send("/advisories", {"advisory_id": name, "package": name, "ecosystem": "wren", "day": 0,
+                                 "severity": 90, "likelihood": 0, "ranges": [{"introduced": None, "fixed": "2.0.0"}]}, "f", name)
+        for i, order in enumerate(("ab", "ba", "ba")):
+            send("/deployments/d/scans", {"day": 0, "packages": [{"package": name, "ecosystem": "wren",
+                 "version": "1.0.1" if i == 2 and name == "a" else "1.0.0"} for name in order]}, "s", str(i))
+        body = {"day": 0, "slots": 2}
+        result = send("/plans", body, "o", "p")
+        self.assertEqual([r["package"] for r in json.loads(result)["plan"]["upgrades"]], ["b", "a"])
+        document = source.export()
+        document.pop("proof", None)
+        self.assertEqual(call(target, "POST", "/_test/import", encode(document))[0], 204)
+        self.assertEqual(call(target, "POST", "/plans", encode(body), "o", "p"), (201, result))
 
 
 if __name__ == "__main__":
