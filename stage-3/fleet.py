@@ -107,6 +107,8 @@ class Deployment(DeploymentState):
     since: int = 0
     shared_opened: bool = False
     first_equal_inventory: dict | None = None
+    restored_order: tuple | None = None
+    order_changed_at: int = 0
 
     def checkpoint(self, day):
         if self.since < day:
@@ -152,6 +154,7 @@ class Fleet:
         self.history_floor = 0
         self.track_history = self.stage == 3
         self.projection_only = False
+        self.replay_sequence = None
         self.past_summaries = {}
         self.has_dependencies = False
         self.dependency_catalog = None
@@ -182,6 +185,8 @@ class Fleet:
                 d.packages = {("plain", name): v for name, v in d.packages.items()}
                 if d.first_equal_inventory is not None:
                     d.first_equal_inventory = {("plain", n): v for n, v in d.first_equal_inventory.items()}
+                if d.restored_order is not None:
+                    d.restored_order = tuple(("plain", n) for n in d.restored_order)
                 d.forecasts.clear()
                 d.wire_packages = None
             self.legacy = False
@@ -255,6 +260,17 @@ class Fleet:
             d.packages = installed
             d.last_scan_day = b["day"]
             return
+        if self.replay_sequence is not None:
+            d.order_changed_at = self.replay_sequence
+            if not changes:
+                # A full replacement with changed contents set both old orders.
+                d.restored_order = None
+            elif d.restored_order is None and d.first_equal_inventory is not None:
+                # The first native import applied same-position edits to its
+                # existing dictionary. Its live endpoint replaced the dictionary.
+                restored = tuple(d.first_equal_inventory)
+                if restored != tuple(installed):
+                    d.restored_order = restored
         d.first_equal_inventory = None
         d.wire_packages = None
         d.roots = None
@@ -275,7 +291,7 @@ class Fleet:
         d.scan_text = display
         d.last_scan_day = b["day"]
 
-    def plan_upgrades(self, day, slots, revision):
+    def plan_upgrades(self, day, slots, revision, restored_through=0):
         if self.legacy:
             return legacy_upgrades(self, day, slots)
         # The first native Stage 3 policy kept the first scan's discovery order
@@ -284,9 +300,12 @@ class Fleet:
         restore = []
         if self.stage == 3 and revision == 1:
             for d in self.deployments.values():
-                if d.first_equal_inventory is not None:
+                order = d.first_equal_inventory
+                if d.restored_order is not None and d.order_changed_at <= restored_through:
+                    order = {name: d.packages[name] for name in d.restored_order}
+                if order is not None:
                     restore.append((d, d.packages))
-                    d.packages = d.first_equal_inventory
+                    d.packages = order
         try:
             if self.has_dependencies:
                 return dependent_upgrades(self, day, slots, revision=revision)

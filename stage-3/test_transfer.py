@@ -1,4 +1,6 @@
+import json
 import secrets
+import zlib
 import unittest
 from email.message import Message
 from unittest.mock import patch
@@ -52,7 +54,6 @@ class TransferTest(unittest.TestCase):
 
 class ScanOrderTest(unittest.TestCase):
     def test_order_only_scan_and_incremental_change_keep_plan_order(self):
-        import json
         from test_retries import call
         source, target = Service(":memory:"), Service(":memory:")
         self.addCleanup(source.db.close)
@@ -82,6 +83,22 @@ class ScanOrderTest(unittest.TestCase):
         body = {"day": 0, "slots": 2}
         result = send("/plans", body, "o", "p")
         self.assertEqual([r["package"] for r in json.loads(result)["plan"]["upgrades"]], ["b", "a"])
+        # Revision one also issued plans after restoring its own incremental
+        # projection. Its journal had no marker for that intervening restore.
+        frames = [row[0] for row in source.db.execute("SELECT entry FROM events ORDER BY seq")]
+        meta, _, payload = zlib.decompress(frames[-1]).partition(b"\n")
+        old_meta = encode(json.loads(meta)[:-1])
+        expected = json.loads(payload)
+        for order in (["a", "b"], ["b", "a"]):
+            rows = sorted(expected["plan"]["upgrades"], key=lambda row: order.index(row["package"]))
+            plan = {"plan": {**body, "upgrades": rows}}
+            frames[-1] = zlib.compress(old_meta + b"\n" + encode(plan))
+            Service.rebuild(frames, verify=True)
+        plan["plan"]["upgrades"] = rows[:1]
+        frames[-1] = zlib.compress(old_meta + b"\n" + encode(plan))
+        with self.assertRaises(Problem):
+            Service.rebuild(frames, verify=True)
+
         document = source.export()
         document.pop("proof", None)
         self.assertEqual(call(target, "POST", "/_test/import", encode(document))[0], 204)

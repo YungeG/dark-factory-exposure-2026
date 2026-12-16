@@ -1,5 +1,6 @@
 import base64
 import binascii
+from bisect import bisect_right
 import hashlib
 import hmac
 import os
@@ -73,6 +74,43 @@ def attempt(fleet, op, ident, body, recorded_plan=None, path_error=None, caller=
         return e.status, e.body
 
 
+class NativeOrderReplay:
+    """Verify revision-one decisions when its journal omitted process restarts and imports."""
+
+    def __init__(self):
+        self.cuts = {0}
+        self.previous_plan = 0
+        self.can_import_prefix = True
+
+    def check(self, fleet, body, outcome, seq):
+        # A restart rebuilt every deployment via full scans (cut zero). An
+        # import at a single global journal position used incremental validation
+        # up to that position. Later live scans with changed contents supersede
+        # that order on their own deployment. Equal scans preserve it.
+        changes = sorted({d.order_changed_at for d in fleet.deployments.values()
+                          if d.restored_order is not None})
+        cuts = self.cuts | {0}
+        if self.can_import_prefix:
+            cuts.add(self.previous_plan)
+            cuts.add(seq)
+            cuts.update(mark for mark in changes if mark >= self.previous_plan)
+        # Two cuts between consecutive changes produce the same fleet. They
+        # remain indistinguishable as future scans supersede either order.
+        representatives = {bisect_right(changes, cut): cut for cut in sorted(cuts)}
+        matches = set()
+        for depth, cut in representatives.items():
+            upgrades = fleet.plan_upgrades(body["day"], body["slots"], 1, restored_through=cut)
+            expected = {"day": body["day"], "slots": body["slots"], "upgrades": upgrades}
+            if encode({"plan": expected}) == outcome:
+                matches.add(depth)
+        require(matches, "Inconsistent historical plan")
+        self.cuts = {representatives[depth] for depth in matches}
+        self.previous_plan = seq
+        # The old import checked all previous plans against its fully
+        # reconstructed state. A prefix it rejected could only be restarted.
+        self.can_import_prefix &= len(changes) in matches
+
+
 class Service:
     def __init__(self, filename):
         self.signer = Signer.local()
@@ -92,6 +130,8 @@ class Service:
         keys = {}
         last_scans = {}
         plan_count = 0
+        native_orders = NativeOrderReplay()
+        current_plans = False
         for seq, frame in enumerate(frames, 1):
             if verify:
                 decoder = zlib.decompressobj()
@@ -125,14 +165,22 @@ class Service:
                 if plan_shard == "worker":
                     fleet.track_history = False
                 last_scans.clear()
+                native_orders.previous_plan = seq - 1
             caller, key, op, ident, body, status = entry[:6]
             revision = 1
             if len(entry) == 8:
                 require(stage == 3 and op == "plan" and type(entry[7]) is int and entry[7] == 2)
                 revision = 2
+                current_plans = True
+                fleet.replay_sequence = None
+            elif stage == 3 and op == "plan":
+                require(not current_plans, "Invalid plan revision sequence")
             require(separator and type(status) is int)
+            old_plan = op == "plan" and stage == 3 and revision == 1 and status == 201
+            # All old decisions need one verifier to keep their possible
+            # restore positions consistent across successive plans.
             delegated = False
-            if plan_shard and op == "plan" and status == 201 and type(body) is dict and body.get("slots"):
+            if plan_shard and not old_plan and op == "plan" and status == 201 and type(body) is dict and body.get("slots"):
                 plan_count += 1
                 delegated = plan_count % 11 < 6
             if verify:
@@ -148,7 +196,11 @@ class Service:
                 # The local image's signature authenticates the exact decision and
                 # every prior byte of its history. Other issuers replay the policy.
                 known = (authenticated and stage == 3) or delegated
-                skip_decision = known and op == "plan" and status == 201
+                if op == "scan" and not current_plans:
+                    fleet.replay_sequence = seq
+                if old_plan and not known and body["day"] >= fleet.day and body["day"] not in fleet.planned:
+                    native_orders.check(fleet, body, outcome, seq)
+                skip_decision = (known or old_plan) and op == "plan" and status == 201
                 issued = {} if skip_decision else None
                 expected_status, expected = attempt(fleet, op, ident, body, issued, path_error, caller,
                                                     inventory, plan_revision=revision)
@@ -170,6 +222,7 @@ class Service:
                 keys[caller, key] = seq
         fleet.promote()
         fleet.projection_only = False
+        fleet.replay_sequence = None
         return fleet, keys
 
     def export(self):
