@@ -35,16 +35,19 @@ class Advisory:
 
 @dataclass
 class Package:
+    revision: int = 0
     issues: list = field(default_factory=list)
     coverage: dict = field(default_factory=dict)
     numbers: dict = field(default_factory=dict)
 
     def release(self, version):
+        self.revision += 1
         number = version_number(version)
         self.numbers[version] = number
         self.coverage[version] = sum(1 << i for i, a in enumerate(self.issues) if a.affects(number))
 
     def publish(self, advisory):
+        self.revision += 1
         bit = 1 << len(self.issues)
         self.issues.append(advisory)
         for version, number in self.numbers.items():
@@ -61,6 +64,7 @@ class Deployment:
     windows: list
     packages: dict = field(default_factory=dict)
     opened: dict = field(default_factory=dict)
+    forecasts: dict = field(default_factory=dict)
     last_scan_day: int | None = None
 
     def record(self):
@@ -115,6 +119,7 @@ class Fleet:
             old, new = d.packages.get(name), installed.get(name)
             if old == new:
                 continue
+            d.forecasts.pop(name, None)
             pkg = self.packages[name]
             before, after = pkg.coverage.get(old, 0), pkg.coverage.get(new, 0)
             for i in bits(before & ~after):
@@ -151,6 +156,7 @@ class Fleet:
             if a.exploited is not None:
                 raise Problem(409, "already_exploited")
             a.exploited = day
+            self.packages[a.package].revision += 1
             a.record["exploited_day"] = day
             result = {"advisory": a.record}
         elif op in ("scan", "change"):

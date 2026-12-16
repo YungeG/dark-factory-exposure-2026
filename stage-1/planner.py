@@ -2,7 +2,6 @@
 from bisect import bisect_left, bisect_right
 from itertools import accumulate
 
-from contract import fields, require
 
 
 def overdue_days(day, horizon, fix_by):
@@ -54,7 +53,7 @@ class PackageChoices:
         current = package.numbers[version]
         start = bisect_right(self.numbers, current)
         if start == len(self.targets):
-            return None
+            return None, None
         mask = package.coverage[version]
         if horizon not in self.base:
             self.base[horizon] = self.costs(
@@ -63,19 +62,25 @@ class PackageChoices:
         # Retaining an old exposure retains its deadline. Starting a new exposure gets
         # the full SLA. Only the additional overdue days differ from the base forecast.
         extras = []
+        valid_until = None
         remaining = mask
         while remaining:
             bit = remaining & -remaining
             i = bit.bit_length() - 1
             remaining ^= bit
             a = package.issues[i]
-            overdue = overdue_days(day, horizon, d.opened[a.id] + a.deadline)
+            fix_by = d.opened[a.id] + a.deadline
+            overdue = overdue_days(day, horizon, fix_by)
+            if overdue < horizon and self.weights[i]:
+                # The forecast next changes when another day crosses this deadline.
+                last_equal = max(day, fix_by - horizon + 1)
+                valid_until = last_equal if valid_until is None else min(valid_until, last_equal)
             extra = overdue - overdue_days(0, horizon, a.deadline)
             if extra and self.weights[i]:
                 extras.append((i, 4 * extra * self.weights[i]))
         signature = (start, mask, horizon, tuple(extras))
         if signature in self.choices:
-            return self.choices[signature]
+            return self.choices[signature], valid_until
         forecast = self.base[horizon]
         if extras:
             forecast = [base + age for base, age in zip(forecast, self.costs(extras))]
@@ -97,7 +102,7 @@ class PackageChoices:
         else:
             result = None
         self.choices[signature] = result
-        return result
+        return result, valid_until
 
 
 def choose_upgrades(fleet, day, slots):
@@ -113,56 +118,23 @@ def choose_upgrades(fleet, day, slots):
         gap = min((w - weekday) % 7 or 7 for w in d.windows)
         horizon = gap + 2
         for name, version in d.packages.items():
-            if name not in catalogs:
-                catalogs[name] = PackageChoices(fleet.packages[name])
-            catalog = catalogs[name]
-            choice = catalog.best(d, version, day, horizon)
+            pkg = fleet.packages[name]
+            cached = d.forecasts.get(name)
+            if (cached is None or cached[0] != pkg.revision or cached[1] != horizon
+                    or (cached[2] is not None and day > cached[2])):
+                if name not in catalogs:
+                    catalogs[name] = PackageChoices(pkg)
+                catalog = catalogs[name]
+                choice, until = catalog.best(d, version, day, horizon)
+                lag = len(catalog.available) - bisect_right(catalog.available, pkg.numbers[version])
+                cached = (pkg.revision, horizon, until, choice, lag)
+                d.forecasts[name] = cached
+            _, _, _, choice, lag = cached
             if choice is None:
                 continue
             corrective, gain, target = choice
-            lag = len(catalog.available) - bisect_right(catalog.available, catalog.package.numbers[version])
             candidates.append((not corrective, -gain * d.criticality, -gap * d.criticality,
                                -lag, d.deployment_id, name, target))
     candidates.sort()
     return [{"deployment_id": did, "package": name, "version": target}
             for _, _, _, _, did, name, target in candidates[:slots]]
-
-def validate_saved_plan(fleet, body, result):
-    # Transfer preserves the decision actually returned. A historical plan needs only
-    # the catalog and windows at its own day to check its legality.
-    fields(result, ("plan",))
-    plan = result["plan"]
-    fields(plan, ("day", "slots", "upgrades"))
-    require(type(plan["day"]) is int and type(plan["slots"]) is int)
-    require(plan["day"] == body["day"] and plan["slots"] == body["slots"])
-    upgrades = plan["upgrades"]
-    require(type(upgrades) is list and len(upgrades) <= body["slots"])
-    weekday = body["day"] % 7
-    chosen = set()
-    for u in upgrades:
-        fields(u, ("deployment_id", "package", "version"))
-        did, name, target = u["deployment_id"], u["package"], u["version"]
-        d = fleet.deployments[did]
-        pkg = fleet.packages[name]
-        require(weekday in d.windows and pkg.numbers[target] > pkg.numbers[d.packages[name]])
-        require((did, name) not in chosen)
-        chosen.add((did, name))
-    if len(upgrades) == body["slots"]:
-        return
-    fixable = {}
-    for did, d in fleet.deployments.items():
-        if weekday not in d.windows:
-            continue
-        for name, version in d.packages.items():
-            if (did, name) in chosen:
-                continue
-            if name not in fixable:
-                pkg = fleet.packages[name]
-                versions = set()
-                common = -1
-                for v in sorted(pkg.numbers, key=pkg.numbers.get, reverse=True):
-                    if pkg.coverage[v] & ~common:
-                        versions.add(v)
-                    common &= pkg.coverage[v]
-                fixable[name] = versions
-            require(version not in fixable[name], "Historical plan left a corrective slot unused")

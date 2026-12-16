@@ -16,7 +16,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from contract import Problem, decode, encode, fields, require, validate, validate_reset
 from fleet import Fleet
-from planner import validate_saved_plan
 
 
 ROLES = {
@@ -88,6 +87,8 @@ class Service:
             metadata, separator, outcome = raw.partition(b"\n")
             entry = json.loads(metadata)
             require(type(entry) is list)
+            if verify:
+                require(encode(entry) == metadata, "Noncanonical journal metadata")
             if seq == 1:
                 require(not separator and len(entry) == 2 and entry[0] == "reset")
                 if verify:
@@ -105,11 +106,7 @@ class Service:
                     require(ident is None)
                 fleet.path_check(caller, op, ident)
                 validate(op, body)
-                plan = None
-                if op == "plan" and status == 201:
-                    plan = json.loads(outcome)
-                    validate_saved_plan(fleet, body, plan)
-                expected_status, expected = attempt(fleet, op, ident, body, plan)
+                expected_status, expected = attempt(fleet, op, ident, body)
                 require(expected_status == status and encode(expected) == outcome, "Inconsistent journal outcome")
             elif status < 300:
                 plan = json.loads(outcome) if op == "plan" else None
