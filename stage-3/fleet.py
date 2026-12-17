@@ -2,6 +2,7 @@
 import bisect
 import re
 from dataclasses import dataclass, field
+from operator import lshift
 
 from contract import ID, Problem, ScanEdits, bounds, require
 from versions import ECOSYSTEMS, version_key
@@ -63,7 +64,9 @@ class Package:
 
     def publish(self, advisory):
         self.revision += 1
-        bit = 1 << len(self.issues)
+        # len() is a native index in the compiled module. Use Python integer
+        # shifting for every advisory, including positions above a machine word.
+        bit = lshift(1, len(self.issues))
         self.issues.append(advisory)
         for version, number in self.numbers.items():
             if advisory.affects(number):

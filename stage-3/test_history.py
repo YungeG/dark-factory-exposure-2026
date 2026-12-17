@@ -29,3 +29,33 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(f.summary(12)["risk"], 22500)
         self.assertEqual(f.summary()["risk"], 0)
         self.assertIsNone(f.deployments["d"].at(1).last_scan_day)
+
+    def test_coverage_across_machine_word_boundaries(self):
+        config = {"teams": [{"team_id": "t", "token": "t"}],
+                  "deployments": [{"deployment_id": "d", "team_id": "t", "criticality": 1, "windows": [0]}],
+                  "feed_token": "f", "ops_token": "o", "scanner_token": "s"}
+        fleet = Fleet(config)
+        def release(version):
+            fleet.mutate("release", None, {"package": "lib", "version": version, "day": 0})
+
+        def scan(version):
+            fleet.mutate("scan", "d", {"day": 0, "packages": [{"package": "lib", "version": version}]})
+
+        release("1.0.0")
+        scan("1.0.0")
+        for index in range(600):
+            fleet.mutate("publish", None, {"package": "lib", "advisory_id": f"a{index}",
+                                         "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                                         "severity": 95, "likelihood": 200, "day": 0})
+        release("1.1.0")
+        release("2.0.0")
+        coverage = fleet.packages["plain", "lib"].coverage
+        self.assertEqual(coverage["1.0.0"], (1 << 600) - 1)
+        self.assertEqual(coverage["1.1.0"], coverage["1.0.0"])
+        self.assertEqual(coverage["2.0.0"], 0)
+        self.assertEqual(fleet.summary()["open_exposures"], 600)
+        self.assertEqual(fleet.plan_upgrades(0, 1, 2)[0]["version"], "2.0.0")
+        scan("2.0.0")
+        self.assertEqual(fleet.summary()["open_exposures"], 0)
+        scan("1.1.0")
+        self.assertEqual(fleet.summary()["open_exposures"], 600)
