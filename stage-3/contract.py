@@ -301,3 +301,41 @@ def frame_inventory(raw, legacy, previous):
     inventory = dict(journal_package(entry, legacy) for entry in entries)
     require(len(inventory) == len(entries), "Duplicate package")
     return inventory, entries
+
+
+@lru_cache(maxsize=32768)
+def encoded_package(name, text, legacy):
+    if legacy:
+        return encode({"package": name, "version": text})
+    return encode({"ecosystem": name[0], "package": name[1], "version": text})
+
+
+@lru_cache(maxsize=4096)
+def deployment_header(did, team, criticality, windows):
+    identity = {"deployment_id": did, "team_id": team, "criticality": criticality, "windows": windows}
+    return b'{"deployment":' + encode(identity)[:-1] + b',"packages":['
+
+
+class ScanReceipt:
+    """Canonical response pieces, reused only for scans of the same inventory identities."""
+
+    def __init__(self):
+        self.indices = {}
+        self.rows = []
+        self.contents = b""
+
+    def render(self, deployment, edits, legacy):
+        if isinstance(edits, ScanEdits) and len(self.rows) == len(deployment.packages):
+            names = edits.keys()
+        else:
+            names = sorted(deployment.packages)
+            self.indices = {name: i for i, name in enumerate(names)}
+            self.rows = [None] * len(names)
+        for name in names:
+            version = deployment.scan_text.get(name, deployment.packages[name])
+            self.rows[self.indices[name]] = encoded_package(name, version, legacy)
+        if names or not self.rows:
+            self.contents = b','.join(self.rows)
+        header = deployment_header(deployment.deployment_id, deployment.team_id, deployment.criticality,
+                                   tuple(deployment.windows))
+        return header + self.contents + b'],"last_scan_day":' + encode(deployment.last_scan_day) + b'}}'

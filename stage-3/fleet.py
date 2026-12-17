@@ -102,6 +102,8 @@ class DeploymentState:
 @dataclass
 class Deployment(DeploymentState):
     forecasts: dict = field(default_factory=dict)
+    changed_offers: set | None = None
+    graph_layout: object = None
     freezes: list = field(default_factory=list)
     history: list = field(default_factory=list)
     since: int = 0
@@ -154,9 +156,11 @@ class Fleet:
         self.history_floor = 0
         self.track_history = self.stage == 3
         self.projection_only = False
+        self.separate_scan_receipts = False
         self.replay_sequence = None
         self.past_summaries = {}
         self.has_dependencies = False
+        self.disjoint_allocation = None
         self.dependency_catalog = None
         self.day = 0
         self.active = {}
@@ -272,6 +276,8 @@ class Fleet:
                 if restored != tuple(installed):
                     d.restored_order = restored
         d.first_equal_inventory = None
+        if not changes and d.graph_layout is not None and installed.keys() != d.packages.keys():
+            d.graph_layout = None
         d.wire_packages = None
         d.roots = None
         for name in (edits if changes else d.packages.keys() | installed.keys()):
@@ -279,6 +285,8 @@ class Fleet:
             if old == new:
                 continue
             d.forecasts.pop(name, None)
+            if d.changed_offers is not None:
+                d.changed_offers.add(name)
             pkg = self.packages[name]
             before, after = pkg.coverage.get(old, 0), pkg.coverage.get(new, 0)
             if before != after:
@@ -382,7 +390,10 @@ class Fleet:
                     d.checkpoint(day)
                 d.criticality = b.get("criticality", d.criticality)
                 d.windows = b.get("windows", d.windows)
-            result = None if self.projection_only else {"deployment": d.record(self.legacy)}
+            if self.projection_only or (op == "scan" and self.separate_scan_receipts):
+                result = None
+            else:
+                result = {"deployment": d.record(self.legacy)}
         elif op == "token":
             target = {"team_id": b["team_id"]} if "team_id" in b else {"role": b["role"]}
             caller = "team/" + b["team_id"] if "team_id" in b else b["role"]
@@ -408,6 +419,8 @@ class Fleet:
             raise ValueError("Unknown mutation")
         if day != self.day or op in ("publish", "exploit", "scan", "change"):
             self.summary_cache = None
+        if op in ("release", "publish", "yank", "exploit"):
+            self.disjoint_allocation = None
         if op in ("release", "publish", "yank"):
             self.dependency_catalog = None
         self.day = day

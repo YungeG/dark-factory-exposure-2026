@@ -4,7 +4,7 @@ from collections import defaultdict
 from itertools import product
 from types import SimpleNamespace
 
-from planner import choose_upgrades, overdue_days
+from planner import choose_upgrades, overdue_days, SingleChoiceAllocation
 
 
 def root_paths(installed, packages):
@@ -56,6 +56,7 @@ class Catalog:
         self.locked = {}
         self.adjacent = defaultdict(set)
         self.components = {}
+        self.layouts = {}
         for source, pkg in packages.items():
             for edges in pkg.requirements.values():
                 for target, interval in edges.items():
@@ -87,6 +88,20 @@ class Catalog:
                 self.components.clear()
             self.components[key] = parts
         return self.components[key]
+
+    def layout(self, deployment):
+        previous = deployment.graph_layout
+        if previous is not None and previous.catalog is self:
+            return previous
+        key = frozenset(deployment.packages)
+        result = self.layouts.get(key)
+        if result is None:
+            result = InstalledGraph(self, key)
+            if len(self.layouts) >= 1024:
+                self.layouts.clear()
+            self.layouts[key] = result
+        deployment.graph_layout = result
+        return result
 
     def targets(self, name):
         if name not in self.versions:
@@ -121,6 +136,33 @@ class Catalog:
                     representatives[signature] = text
             self.versions[name] = sorted(set(representatives.values()) | set(oldest.values()), key=pkg.numbers.get, reverse=True)
         return self.versions[name]
+
+
+class InstalledGraph:
+    """Release choices and component order for one set of installed package names."""
+
+    def __init__(self, catalog, installed):
+        self.catalog = catalog
+        self.components = catalog.split(installed)
+        self.component = {n: i for i, part in enumerate(self.components) for n in part}
+        self.sources = tuple(catalog.sources.intersection(installed))
+        self.impossible = {
+            n: {v for v, reqs in catalog.packages[n].requirements.items()
+                if any(target not in installed for target in reqs)}
+            for n in self.sources
+        }
+        self.release_count = sum(len(catalog.packages[n].numbers) for n in installed)
+        self.fixes = {}
+
+    def corrections(self, name, current):
+        key = name, current
+        if key not in self.fixes:
+            pkg = self.catalog.packages[name]
+            absent = self.impossible.get(name, ())
+            self.fixes[key] = [target for target in self.catalog.targets(name)
+                               if pkg.numbers[target] > pkg.numbers[current] and target not in absent
+                               and pkg.coverage[current] & ~pkg.coverage[target]]
+        return self.fixes[key]
 
 
 class DeploymentSearch:
@@ -320,6 +362,7 @@ def repair_allocation(fleet, catalog, day, slots, proposed):
     paid = set()
     chosen = {}
     broken = []
+    had_conflicts = False
     templates = {}
 
     def model(d, names):
@@ -338,21 +381,34 @@ def repair_allocation(fleet, catalog, day, slots, proposed):
     # installed packages that declare an edge in the release catalog.
     for did, moves in proposed.items():
         d = fleet.deployments[did]
+        graph = catalog.layout(d)
+        current = chosen[did] = moves.copy()
         conflicts = set()
-        for n in catalog.sources.intersection(d.packages):
+        for n in graph.sources:
             pkg = fleet.packages[n]
             for dest, bounds in pkg.requirements.get(moves.get(n, d.packages[n]), {}).items():
                 if n not in moves and dest not in moves:
                     continue
                 version = moves.get(dest, d.packages.get(dest))
                 if version is None or not holds(fleet.packages[dest].numbers[version], bounds):
-                    conflicts.add(n)
-        current = chosen[did] = moves.copy()
+                    conflicts.add(graph.component[n])
+                    break
         if conflicts:
-            for names in catalog.split(d.packages):
-                if conflicts.intersection(names):
-                    removed = {n: current.pop(n) for n in names if n in current}
-                    broken.append((model(d, names), removed))
+            had_conflicts = True
+            for index in sorted(conflicts):
+                names = graph.components[index]
+                if len(names) == 1:
+                    # No other installed node can fix a missing dependency.
+                    current.pop(names[0], None)
+                    continue
+                feasible = {}
+                for n in names:
+                    if n in current:
+                        target = current.pop(n)
+                        if target not in graph.impossible.get(n, ()):
+                            feasible[n] = target
+                if feasible:
+                    broken.append((model(d, names), feasible))
         paid.update((did if n[0] == "plain" else "", n, t) for n, t in current.items())
 
     def buy(search, name, target):
@@ -370,29 +426,35 @@ def repair_allocation(fleet, catalog, day, slots, proposed):
                 buy(search, name, target)
     # Resolve any remaining slack. Generate candidates lazily: a large plan
     # commonly needs just one more closure after a partial component is removed.
-    while broken and len(paid) < slots:
+    while had_conflicts and len(paid) < slots:
         changed = False
         for did, d in fleet.deployments.items():
             if day % 7 not in d.windows or d.frozen_until(day) is not None or not d.opened:
                 continue
             fixed = chosen.get(did, {})
-            for names in catalog.split(d.packages):
+            graph = catalog.layout(d)
+            for names in graph.components:
                 if len(paid) == slots:
                     break
                 search = None
                 for name in names:
                     if name in fixed or len(paid) == slots:
                         continue
-                    pkg = fleet.packages[name]
-                    old = d.packages[name]
-                    exposed = pkg.coverage[old]
-                    if not exposed:
+                    targets = graph.corrections(name, d.packages[name])
+                    if not targets:
+                        continue
+                    if len(names) == 1:
+                        target = targets[0]
+                        fixed = chosen.setdefault(did, {})
+                        fixed[name] = target
+                        paid.add((did if name[0] == "plain" else "", name, target))
+                        changed = True
                         continue
                     if search is None:
                         search = model(d, names)
                         search.chosen.update((n, fixed[n]) for n in names if n in fixed)
-                    for target in search.domain(name):
-                        if exposed & ~pkg.coverage[target] and buy(search, name, target):
+                    for target in targets:
+                        if buy(search, name, target):
                             fixed = chosen[did]
                             changed = True
                             break
@@ -407,19 +469,24 @@ def repair_allocation(fleet, catalog, day, slots, proposed):
 def dependent_upgrades(fleet, day, slots, revision=2):
     if slots == 0:
         return []
+    catalog = fleet.dependency_catalog
+    if catalog is None:
+        catalog = fleet.dependency_catalog = Catalog(fleet.packages)
+    choices = sum(catalog.layout(d).release_count for d in fleet.deployments.values())
+    large = revision >= 2 and choices > 30_000
+    if large and any(eco != "plain" for eco, _ in fleet.packages):
+        if fleet.disjoint_allocation is None:
+            fleet.disjoint_allocation = SingleChoiceAllocation(fleet)
+        assignments = fleet.disjoint_allocation.assignments(fleet, day, slots)
+        if assignments is not None:
+            return repair_allocation(fleet, catalog, day, slots, assignments)
     proposal = choose_upgrades(fleet, day, slots)
     if not proposal:
         return []
     assignments = defaultdict(dict)
     for row in proposal:
         assignments[row["deployment_id"]][row["ecosystem"], row["package"]] = row["version"]
-    catalog = fleet.dependency_catalog
-    if catalog is None:
-        catalog = fleet.dependency_catalog = Catalog(fleet.packages)
-    # A large Cartesian product calls for repairing the relaxed allocation in
-    # place. Both strategies search all admissible completions when slots remain.
-    choices = sum(len(fleet.packages[n].numbers) for d in fleet.deployments.values() for n in d.packages)
-    if revision >= 2 and choices > 30_000:
+    if large:
         return repair_allocation(fleet, catalog, day, slots, assignments)
     if all((revision >= 2 or all(not catalog.adjacent[n].intersection(fleet.deployments[did].packages)
                                  for n in chosen)) and compatible(fleet, fleet.deployments[did], chosen)

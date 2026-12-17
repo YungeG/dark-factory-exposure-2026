@@ -1,5 +1,6 @@
 """Estimate cumulative risk, then spend slots on their marginal fleet-wide reduction."""
 from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field
 from heapq import heapify, heappop, heappush
 from itertools import accumulate
 
@@ -123,38 +124,48 @@ class PackageChoices:
         return self.choices[signature], until
 
 
-def alternatives(fleet, day):
+def next_window(d, day):
     weekday = day % 7
+    if weekday not in d.windows or (d.freezes and d.frozen_until(day) is not None):
+        return 0
+    gap = min((w - weekday) % 7 or 7 for w in d.windows)
+    while d.freezes:
+        end = d.frozen_until(day + gap)
+        if end is None:
+            break
+        gap = end - day + min((w - end) % 7 or 7 for w in d.windows)
+    return gap
+
+
+def installed_options(d, name, version, pkg, day, horizon):
+    cached = d.forecasts.get(name)
+    if (cached is None or cached[0] != pkg.revision or cached[1] != horizon
+            or (cached[2] is not None and day > cached[2])):
+        catalog = pkg.catalog
+        if catalog is None or catalog.revision != pkg.revision:
+            catalog = pkg.catalog = PackageChoices(pkg)
+        if catalog.day != day:
+            catalog.choices.clear()
+            catalog.day = day
+        options, until = catalog.options(d, version, day, horizon)
+        if options and pkg.ecosystem == "plain":
+            options = (max(options),)
+        lag = len(catalog.available) - bisect_right(catalog.available, pkg.numbers[version])
+        cached = (pkg.revision, horizon, until, options, lag)
+        d.forecasts[name] = cached
+    return cached
+
+
+def alternatives(fleet, day):
     for did, d in fleet.deployments.items():
-        if weekday not in d.windows or (d.freezes and d.frozen_until(day) is not None):
-            continue
-        gap = min((w - weekday) % 7 or 7 for w in d.windows)
-        while d.freezes:
-            end = d.frozen_until(day + gap)
-            if end is None:
-                break
-            gap = end - day + min((w - end) % 7 or 7 for w in d.windows)
-        horizon = min(gap + 2, 180)
-        for name, version in d.packages.items():
-            pkg = fleet.packages[name]
-            cached = d.forecasts.get(name)
-            if (cached is None or cached[0] != pkg.revision or cached[1] != horizon
-                    or (cached[2] is not None and day > cached[2])):
-                catalog = pkg.catalog
-                if catalog is None or catalog.revision != pkg.revision:
-                    catalog = pkg.catalog = PackageChoices(pkg)
-                if catalog.day != day:
-                    catalog.choices.clear()
-                    catalog.day = day
-                options, until = catalog.options(d, version, day, horizon)
-                if options and pkg.ecosystem == "plain":
-                    options = (max(options),)
-                lag = len(catalog.available) - bisect_right(catalog.available, pkg.numbers[version])
-                cached = (pkg.revision, horizon, until, options, lag)
-                d.forecasts[name] = cached
-            options, lag = cached[3:]
-            if options:
-                yield did, name, d.criticality, gap, lag, options
+        gap = next_window(d, day)
+        if gap:
+            horizon = min(gap + 2, 180)
+            for name, version in d.packages.items():
+                cached = installed_options(d, name, version, fleet.packages[name], day, horizon)
+                options, lag = cached[3:]
+                if options:
+                    yield did, name, d.criticality, gap, lag, options
 
 
 def individual_plan(fleet, day, slots, legacy):
@@ -208,6 +219,15 @@ def choose_upgrades(fleet, day, slots):
         return []
     if all(eco == "plain" for eco, _ in fleet.packages):
         return individual_plan(fleet, day, slots, False)
+
+    if (not fleet.has_dependencies
+            and sum(len(d.packages) for d in fleet.deployments.values()) >= 2000):
+        if fleet.disjoint_allocation is None:
+            fleet.disjoint_allocation = SingleChoiceAllocation(fleet)
+        assignments = fleet.disjoint_allocation.assignments(fleet, day, slots)
+        if assignments is not None:
+            return [{"deployment_id": did, "ecosystem": name[0], "package": name[1], "version": text}
+                    for did, moves in assignments.items() for name, text in moves.items()]
 
     # Each group buys a released target once. A later group may improve a member
     # already covered by an earlier group. Its bid is only that incremental benefit.
@@ -280,3 +300,127 @@ def choose_upgrades(fleet, day, slots):
                 break
     return [{"deployment_id": did, "ecosystem": name[0], "package": name[1], "version": group[3]}
             for (did, name), group in zip(pairs, assignment) if group is not None]
+
+
+@dataclass
+class DeploymentOffers:
+    schedule: tuple | None = None
+    rows: dict = field(default_factory=dict)
+    expirations: list = field(default_factory=list)
+    deadlines: dict = field(default_factory=dict)
+
+
+MULTIPLE_CHOICES = object()
+
+
+class SingleChoiceAllocation:
+    """Maintain disjoint slot bids across scans, windows and deadline changes."""
+
+    def __init__(self, fleet):
+        self.states = {did: DeploymentOffers() for did in fleet.deployments}
+        self.totals = {}
+        self.corrective = {}
+        self.harmful = set()
+        self.multiple = 0
+        self.scale = 1 + 70 * len(fleet.deployments)
+        for d in fleet.deployments.values():
+            d.changed_offers = set()
+
+    def remove(self, offer):
+        if offer is None:
+            return
+        if offer is MULTIPLE_CHOICES:
+            self.multiple -= 1
+            return
+        group, score, closes, fallback = offer
+        if fallback is not None:
+            self.harmful.remove(fallback)
+            return
+        self.totals[group] -= score
+        if not self.totals[group]:
+            del self.totals[group]
+        if closes:
+            self.corrective[group] -= 1
+            if not self.corrective[group]:
+                del self.corrective[group]
+
+    def add(self, did, name, crit, gap, options):
+        if not options:
+            return None
+        if len(options) != 1:
+            self.multiple += 1
+            return MULTIPLE_CHOICES
+        closes, gain, rank, target = options[0]
+        group = (name, -rank, did if name[0] == "plain" else "", target)
+        if gain < 0:
+            if not closes:
+                return None
+            fallback = (-gain * crit, did, name, -rank, group)
+            self.harmful.add(fallback)
+            return group, 0, closes, fallback
+        score = gain * crit * self.scale + (1 + closes) * crit * min(gap, 7)
+        self.totals[group] = self.totals.get(group, 0) + score
+        if closes:
+            self.corrective[group] = self.corrective.get(group, 0) + 1
+        return group, score, closes, None
+
+    def assignments(self, fleet, day, slots):
+        for did, d in fleet.deployments.items():
+            gap = next_window(d, day)
+            state = self.states[did]
+            rows, expirations, deadlines = state.rows, state.expirations, state.deadlines
+            key = gap, d.criticality
+            dirty = d.changed_offers
+            if state.schedule != key:
+                dirty.update(rows)
+                dirty.update(d.packages)
+                expirations.clear()
+                deadlines.clear()
+                state.schedule = key
+            while expirations and expirations[0][0] <= day:
+                expires, name = heappop(expirations)
+                if deadlines.get(name) == expires:
+                    dirty.add(name)
+            for name in dirty:
+                self.remove(rows.pop(name, None))
+                deadlines.pop(name, None)
+                if not gap or name not in d.packages:
+                    continue
+                cached = installed_options(d, name, d.packages[name], fleet.packages[name],
+                                           day, min(gap + 2, 180))
+                until, options = cached[2], cached[3]
+                if until is not None:
+                    deadlines[name] = until + 1
+                    heappush(expirations, (until + 1, name))
+                offer = self.add(did, name, d.criticality, gap, options)
+                if offer is not None:
+                    rows[name] = offer
+            dirty.clear()
+            if len(expirations) > 2 * len(d.packages) + 8:
+                expirations[:] = [(expires, name) for name, expires in deadlines.items()]
+                heapify(expirations)
+        if self.multiple:
+            return None
+        paid = set(sorted(self.corrective, key=lambda g: (-self.totals[g], g))[:slots])
+        extra = set()
+        if len(paid) < slots and self.harmful:
+            all_groups = paid.copy()
+            for _, did, name, _, group in sorted(self.harmful):
+                extra.add((did, name))
+                all_groups.add(group)
+                if len(all_groups) == slots:
+                    break
+        result = {}
+        for did, d in fleet.deployments.items():
+            rows = self.states[did].rows
+            selected = {}
+            # Public row order follows deployment and inventory discovery order.
+            for name in d.packages:
+                offer = rows.get(name)
+                if offer is not None:
+                    group, _, _, fallback = offer
+                    if (fallback is None and group in paid) or (fallback is not None and (did, name) in extra):
+                        selected[name] = group[3]
+            if selected:
+                result[did] = selected
+        return result

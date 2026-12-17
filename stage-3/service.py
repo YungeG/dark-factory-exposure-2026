@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from contract import (Problem, decode, encode, fields, frame_inventory, frame_metadata,
+from contract import (Problem, ScanReceipt, decode, encode, fields, frame_inventory, frame_metadata,
                       journal_value, require, validate, validate_read_body, validate_reset)
 from fleet import Fleet
 from signing import Signer, verify_proof
@@ -126,11 +126,11 @@ class Service:
         self.fleet, self.keys = self.rebuild(frames, verify=False)
 
     @staticmethod
-    def rebuild(frames, verify, max_stage=3, authenticated=False, plan_shard=None):
+    def rebuild(frames, verify, max_stage=3, authenticated=False, prefix_length=0, history=True):
         fleet = Fleet()
         keys = {}
         previous_wire = {}
-        plan_count = 0
+        scan_receipts = {}
         native_orders = NativeOrderReplay()
         current_plans = False
         # Only this image's verified signature proves every byte of the native
@@ -138,7 +138,11 @@ class Service:
         # Earlier producing stages always undergo their original checks.
         trusted_native = False
         for seq, frame in enumerate(frames, 1):
-            if verify and not trusted_native:
+            check = verify and seq > prefix_length and not trusted_native
+            if seq == prefix_length + 1:
+                fleet.projection_only = not check
+                fleet.separate_scan_receipts = check
+            if check:
                 decoder = zlib.decompressobj()
                 raw = decoder.decompress(frame)
                 require(decoder.eof and not decoder.unused_data)
@@ -147,7 +151,7 @@ class Service:
             metadata, separator, outcome = raw.partition(b"\n")
             entry, envelope, scan_bytes = frame_metadata(metadata)
             require(type(entry) is list)
-            if verify and not trusted_native:
+            if check:
                 require(encode(entry) == envelope, "Noncanonical journal metadata")
             if seq == 1:
                 require(not separator and entry and entry[0] == "reset")
@@ -158,8 +162,10 @@ class Service:
                     validate_reset(entry[1])
                 fleet = Fleet(entry[1], legacy=stage == 1, stage=stage)
                 trusted_native = authenticated and stage == 3
-                fleet.projection_only = not verify or trusted_native
-                if plan_shard == "worker":
+                check = verify and seq > prefix_length and not trusted_native
+                fleet.projection_only = not check
+                fleet.separate_scan_receipts = not fleet.projection_only
+                if not history:
                     fleet.track_history = False
                 continue
             require(len(entry) in (6, 7, 8))
@@ -169,10 +175,13 @@ class Service:
             if stage != fleet.stage:
                 fleet.promote(stage)
                 trusted_native = authenticated and stage == 3
-                fleet.projection_only = not verify or trusted_native
-                if plan_shard == "worker":
+                check = verify and seq > prefix_length and not trusted_native
+                fleet.projection_only = not check
+                fleet.separate_scan_receipts = not fleet.projection_only
+                if not history:
                     fleet.track_history = False
                 previous_wire.clear()
+                scan_receipts.clear()
                 native_orders.previous_plan = seq - 1
             caller, key, op, ident, body, status = entry[:6]
             revision = 1
@@ -185,14 +194,13 @@ class Service:
                 require(not current_plans, "Invalid plan revision sequence")
             require(separator and type(status) is int)
             old_plan = op == "plan" and stage == 3 and revision == 1 and status == 201
-            # All old decisions need one verifier to keep their possible
-            # restore positions consistent across successive plans.
-            delegated = False
-            if plan_shard and not old_plan and op == "plan" and status == 201 and type(body) is dict and body.get("slots"):
-                plan_count += 1
-                delegated = plan_count % 11 < 6
+            # Revision-one decisions share one sequence of possible restore positions.
+            # Keep that sequence on the final projection even for an independently
+            # checked prefix. Other prefix outcomes have already been assigned a verifier.
+            if verify and not trusted_native and op == "scan" and not current_plans:
+                fleet.replay_sequence = seq
             entries = None
-            if verify and not trusted_native:
+            if check or (verify and seq <= prefix_length and old_plan):
                 require(op in ROLES and caller in fleet.active and caller.split("/", 1)[0] in ROLES[op])
                 require(type(key) is str and 1 <= len(key) <= 200 and (caller, key) not in keys)
                 if op in ("scan", "change", "exploit"):
@@ -203,33 +211,34 @@ class Service:
                 inventory = validate(op, body, legacy=stage == 1, stage=stage)
                 if scan_bytes is not None:
                     inventory, entries = frame_inventory(scan_bytes, stage == 1, previous_wire.get(ident))
-                if op == "scan" and not current_plans:
-                    fleet.replay_sequence = seq
                 if old_plan and body["day"] >= fleet.day and body["day"] not in fleet.planned:
                     native_orders.check(fleet, body, outcome, seq)
-                skip_decision = (delegated or old_plan) and op == "plan" and status == 201
-                issued = {} if skip_decision else None
+                issued = {} if old_plan else None
                 expected_status, expected = attempt(fleet, op, ident, body, issued, path_error, caller,
                                                     inventory, plan_revision=revision)
-                require(expected_status == status and (skip_decision or encode(expected) == outcome), "Inconsistent journal outcome")
+                require(expected_status == status, "Inconsistent journal status")
+                if op == "scan" and status == 200:
+                    receipt = scan_receipts.get(ident)
+                    if receipt is None:
+                        receipt = scan_receipts[ident] = ScanReceipt()
+                    require(receipt.render(fleet.deployments[ident], inventory, fleet.legacy) == outcome,
+                            "Inconsistent scan response")
+                elif not old_plan:
+                    require(encode(expected) == outcome, "Inconsistent journal outcome")
             elif status < 300:
-                if plan_shard == "worker" and delegated:
-                    actual, result = attempt(fleet, op, ident, body, caller=caller, plan_revision=revision)
-                    require(actual == status and encode(result) == outcome, "Inconsistent journal plan")
-                else:
-                    saved = {} if op == "plan" else None
-                    inventory = None
-                    if scan_bytes is not None:
-                        inventory, entries = frame_inventory(scan_bytes, stage == 1, previous_wire.get(ident))
-                    elif op == "scan":
-                        inventory = validate(op, body, legacy=stage == 1, stage=stage)
-                    attempt(fleet, op, ident, body, saved, caller=caller, inventory=inventory)
+                saved = {} if op == "plan" else None
+                inventory = None
+                if scan_bytes is not None:
+                    inventory, entries = frame_inventory(scan_bytes, stage == 1, previous_wire.get(ident))
+                elif op == "scan":
+                    inventory = validate(op, body, legacy=stage == 1, stage=stage)
+                attempt(fleet, op, ident, body, saved, caller=caller, inventory=inventory)
             if op == "scan" and status == 200:
                 previous_wire[ident] = entries
-            if plan_shard != "worker":
-                keys[caller, key] = seq
+            keys[caller, key] = seq
         fleet.promote()
         fleet.projection_only = False
+        fleet.separate_scan_receipts = False
         fleet.replay_sequence = None
         return fleet, keys
 
@@ -271,17 +280,19 @@ class Service:
                 offset += length
             max_stage = FORMATS.index(doc["format"]) + 1
             if not authenticated and len(frames) >= 6000:
-                # The main verifier checks every mutation. A second projection
-                # recomputes a disjoint share of expensive plan decisions on the
-                # second CPU; replacement waits for both checks to finish.
+                # Validate two contiguous ranges. The final projection reads the
+                # prefix as committed events while its peer independently checks
+                # their semantics. Only the prefix is projected twice.
+                split = len(frames) * 3 // 5
                 with tempfile.TemporaryFile() as archive:
-                    archive.write(raw)
+                    end = sum(SIZE.size + len(frame) for frame in frames[:split])
+                    archive.write(view[:end])
                     archive.seek(0)
-                    with subprocess.Popen([sys.executable, __file__, "--verify-plans"],
+                    with subprocess.Popen([sys.executable, str(Path(__file__).with_name("server.py")), "--verify-prefix", str(max_stage)],
                                           stdin=archive, stdout=subprocess.DEVNULL) as worker:
                         try:
-                            fleet, keys = self.rebuild(frames, True, max_stage, plan_shard="main")
-                            require(worker.wait() == 0, "Invalid journal plan")
+                            fleet, keys = self.rebuild(frames, True, max_stage, prefix_length=split)
+                            require(worker.wait() == 0, "Invalid journal prefix")
                         finally:
                             if worker.poll() is None:
                                 worker.kill()
@@ -462,11 +473,15 @@ def input_frames(stream):
         yield stream.read(length)
 
 
-if __name__ == "__main__":
+def main():
+    import gc
+    # Dense recovery retains historical state while discarding many temporary
+    # records. Amortize heap sweeps over a larger batch of those allocations.
+    gc.set_threshold(50_000, 20, 20)
     sys.set_int_max_str_digits(0)
-    if sys.argv[1:] == ["--verify-plans"]:
+    if len(sys.argv) == 3 and sys.argv[1] == "--verify-prefix":
         try:
-            Service.rebuild(input_frames(sys.stdin.buffer), verify=False, plan_shard="worker")
+            Service.rebuild(input_frames(sys.stdin.buffer), True, int(sys.argv[2]), history=False)
         except Exception:
             sys.exit(1)
         sys.exit(0)
@@ -476,3 +491,7 @@ if __name__ == "__main__":
     server = Server(("0.0.0.0", int(os.environ.get("PORT", 8080))), Handler)
     server.service = service
     server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

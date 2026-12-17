@@ -6,7 +6,7 @@ from email.message import Message
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from contract import Problem, ScanEdits, encode, frame_inventory, frame_metadata
+from contract import Problem, ScanEdits, ScanReceipt, encode, frame_inventory, frame_metadata
 from service import Service
 from signing import Signer
 
@@ -76,6 +76,24 @@ class ScanFrameTest(unittest.TestCase):
                 inventory(rows, previous)
         with self.assertRaises(Problem):
             inventory([b], legacy=True)
+
+    def test_scan_receipt_matches_full_response_after_edits_and_replacements(self):
+        from fleet import Deployment
+
+        d = Deployment("d", "t", 1, [6, 0])
+        a, b = ("wren", "lib"), ("plain", "lib")
+        receipt = ScanReceipt()
+        for i, (edits, inventory, display) in enumerate((
+            ({}, {a: "1.0.0", b: "2.0.0"}, {}),
+            (ScanEdits({a: "1.0.0+build"}), {a: "1.0.0", b: "2.0.0"}, {a: "1.0.0+build"}),
+            (ScanEdits(), {a: "1.0.0", b: "2.0.0"}, {a: "1.0.0+build"}),
+            ({}, {b: "1.0.0", ("heron", "other"): "0.2"}, {}),
+            ({}, {}, {}),
+        )):
+            d.packages, d.scan_text, d.wire_packages = inventory, display, None
+            d.last_scan_day = i + 10**20
+            d.criticality = 1 + i
+            self.assertEqual(receipt.render(d, edits, False), encode({"deployment": d.record()}))
 
 
 class ScanOrderTest(unittest.TestCase):
