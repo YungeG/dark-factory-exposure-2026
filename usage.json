@@ -1,0 +1,24 @@
+{
+  "workspace": "/home/ygguo/agent-projs/money-maker/dark-factory/final-run",
+  "sessions": 9,
+  "models": {
+    "gpt-6.2-sol": {
+      "input": 1975739,
+      "cache_write": 0,
+      "cache_read": 445185073,
+      "output": 428737,
+      "first": "2026-12-16T14:23:20.276Z",
+      "last": "2026-12-17T04:55:33.320Z",
+      "sessions": 2
+    },
+    "gpt-6.2-astra": {
+      "input": 2368340,
+      "cache_write": 0,
+      "cache_read": 254054185,
+      "output": 572836,
+      "first": "2026-12-16T14:24:22.971Z",
+      "last": "2026-12-17T04:53:58.901Z",
+      "sessions": 7
+    }
+  }
+}
