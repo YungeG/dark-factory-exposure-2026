@@ -6,7 +6,7 @@ from email.message import Message
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from contract import Problem, encode
+from contract import Problem, ScanEdits, encode, frame_inventory, frame_metadata
 from service import Service
 from signing import Signer
 
@@ -50,6 +50,32 @@ class TransferTest(unittest.TestCase):
                 post(destination, "/_test/import", archive)
             self.assertEqual((rejection.exception.status, rejection.exception.code), (422, "validation_failed"))
             self.assertEqual(destination.export(), before)
+
+
+class ScanFrameTest(unittest.TestCase):
+    def test_cached_entries_preserve_identity_order_and_validate_new_fragments(self):
+        a = {"package": "p", "version": "1.0.0"}
+        b = {"ecosystem": "wren", "package": "p", "version": "1.0.0+a"}
+        def inventory(rows, previous=None, legacy=False):
+            req = ["scanner", 'retry "packages":[x]', "scan", "d", {"day": 0, "packages": rows}, 200]
+            entry, envelope, payload = frame_metadata(encode(req))
+            self.assertEqual(entry[1], req[1])
+            self.assertEqual(encode(entry), envelope)
+            return frame_inventory(payload, legacy, previous)
+
+        full, previous = inventory([a, b])
+        self.assertEqual(list(full), [("plain", "p"), ("wren", "p")])
+        edits, _ = inventory([a, {**b, "version": "1.0.0+b"}], previous)
+        self.assertIsInstance(edits, ScanEdits)
+        self.assertEqual(edits, {("wren", "p"): "1.0.0+b"})
+        reordered, _ = inventory([b, a], previous)
+        self.assertEqual(list(reordered), list(reversed(full)))
+        for rows in ([a, {**a, "ecosystem": "plain"}], [a, {**b, "extra": True}],
+                     [a, {**b, "version": "]"}], [{"package": "p", "version": 1}]):
+            with self.subTest(rows=rows), self.assertRaises((Problem, ValueError)):
+                inventory(rows, previous)
+        with self.assertRaises(Problem):
+            inventory([b], legacy=True)
 
 
 class ScanOrderTest(unittest.TestCase):

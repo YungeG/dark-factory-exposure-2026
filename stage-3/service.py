@@ -16,7 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from contract import Problem, decode, encode, fields, journal_value, require, validate, validate_read_body, validate_reset
+from contract import (Problem, decode, encode, fields, frame_inventory, frame_metadata,
+                      journal_value, require, validate, validate_read_body, validate_reset)
 from fleet import Fleet
 from signing import Signer, verify_proof
 
@@ -128,22 +129,26 @@ class Service:
     def rebuild(frames, verify, max_stage=3, authenticated=False, plan_shard=None):
         fleet = Fleet()
         keys = {}
-        last_scans = {}
+        previous_wire = {}
         plan_count = 0
         native_orders = NativeOrderReplay()
         current_plans = False
+        # Only this image's verified signature proves every byte of the native
+        # suffix was previously committed here or verified during import.
+        # Earlier producing stages always undergo their original checks.
+        trusted_native = False
         for seq, frame in enumerate(frames, 1):
-            if verify:
+            if verify and not trusted_native:
                 decoder = zlib.decompressobj()
                 raw = decoder.decompress(frame)
                 require(decoder.eof and not decoder.unused_data)
             else:
                 raw = zlib.decompress(frame)
             metadata, separator, outcome = raw.partition(b"\n")
-            entry = journal_value(metadata)
+            entry, envelope, scan_bytes = frame_metadata(metadata)
             require(type(entry) is list)
-            if verify:
-                require(encode(entry) == metadata, "Noncanonical journal metadata")
+            if verify and not trusted_native:
+                require(encode(entry) == envelope, "Noncanonical journal metadata")
             if seq == 1:
                 require(not separator and entry and entry[0] == "reset")
                 require(len(entry) in (2, 3))
@@ -152,7 +157,8 @@ class Service:
                 if verify:
                     validate_reset(entry[1])
                 fleet = Fleet(entry[1], legacy=stage == 1, stage=stage)
-                fleet.projection_only = not verify
+                trusted_native = authenticated and stage == 3
+                fleet.projection_only = not verify or trusted_native
                 if plan_shard == "worker":
                     fleet.track_history = False
                 continue
@@ -162,9 +168,11 @@ class Service:
             require(stage >= fleet.stage, "Invalid journal stage sequence")
             if stage != fleet.stage:
                 fleet.promote(stage)
+                trusted_native = authenticated and stage == 3
+                fleet.projection_only = not verify or trusted_native
                 if plan_shard == "worker":
                     fleet.track_history = False
-                last_scans.clear()
+                previous_wire.clear()
                 native_orders.previous_plan = seq - 1
             caller, key, op, ident, body, status = entry[:6]
             revision = 1
@@ -183,7 +191,8 @@ class Service:
             if plan_shard and not old_plan and op == "plan" and status == 201 and type(body) is dict and body.get("slots"):
                 plan_count += 1
                 delegated = plan_count % 11 < 6
-            if verify:
+            entries = None
+            if verify and not trusted_native:
                 require(op in ROLES and caller in fleet.active and caller.split("/", 1)[0] in ROLES[op])
                 require(type(key) is str and 1 <= len(key) <= 200 and (caller, key) not in keys)
                 if op in ("scan", "change", "exploit"):
@@ -191,22 +200,18 @@ class Service:
                 else:
                     require(ident is None)
                 path_error = fleet.path_refusal(caller, op, ident)
-                previous = last_scans.get(ident) if op == "scan" else None
-                inventory = validate(op, body, legacy=stage == 1, stage=stage, previous_scan=previous)
-                # The local image's signature authenticates the exact decision and
-                # every prior byte of its history. Other issuers replay the policy.
-                known = (authenticated and stage == 3) or delegated
+                inventory = validate(op, body, legacy=stage == 1, stage=stage)
+                if scan_bytes is not None:
+                    inventory, entries = frame_inventory(scan_bytes, stage == 1, previous_wire.get(ident))
                 if op == "scan" and not current_plans:
                     fleet.replay_sequence = seq
-                if old_plan and not known and body["day"] >= fleet.day and body["day"] not in fleet.planned:
+                if old_plan and body["day"] >= fleet.day and body["day"] not in fleet.planned:
                     native_orders.check(fleet, body, outcome, seq)
-                skip_decision = (known or old_plan) and op == "plan" and status == 201
+                skip_decision = (delegated or old_plan) and op == "plan" and status == 201
                 issued = {} if skip_decision else None
                 expected_status, expected = attempt(fleet, op, ident, body, issued, path_error, caller,
                                                     inventory, plan_revision=revision)
                 require(expected_status == status and (skip_decision or encode(expected) == outcome), "Inconsistent journal outcome")
-                if op == "scan" and status == 200:
-                    last_scans[ident] = body["packages"]
             elif status < 300:
                 if plan_shard == "worker" and delegated:
                     actual, result = attempt(fleet, op, ident, body, caller=caller, plan_revision=revision)
@@ -214,10 +219,13 @@ class Service:
                 else:
                     saved = {} if op == "plan" else None
                     inventory = None
-                    if op == "scan":
-                        inventory = validate(op, body, legacy=stage == 1, stage=stage, previous_scan=last_scans.get(ident))
-                        last_scans[ident] = body["packages"]
+                    if scan_bytes is not None:
+                        inventory, entries = frame_inventory(scan_bytes, stage == 1, previous_wire.get(ident))
+                    elif op == "scan":
+                        inventory = validate(op, body, legacy=stage == 1, stage=stage)
                     attempt(fleet, op, ident, body, saved, caller=caller, inventory=inventory)
+            if op == "scan" and status == 200:
+                previous_wire[ident] = entries
             if plan_shard != "worker":
                 keys[caller, key] = seq
         fleet.promote()
@@ -253,12 +261,13 @@ class Service:
                 verify_proof(doc["proof"], digest)
                 authenticated = self.signer is not None and self.signer.public == doc["proof"]["public_key"]
             frames = []
+            view = memoryview(raw)
             offset = 0
             while offset < len(raw):
                 length, = SIZE.unpack_from(raw, offset)
                 offset += SIZE.size
                 require(0 < length <= len(raw) - offset)
-                frames.append(raw[offset:offset + length])
+                frames.append(view[offset:offset + length])
                 offset += length
             max_stage = FORMATS.index(doc["format"]) + 1
             if not authenticated and len(frames) >= 6000:

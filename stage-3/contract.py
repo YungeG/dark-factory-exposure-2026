@@ -250,3 +250,54 @@ def validate(op, b, legacy=False, stage=3, previous_scan=None):
         raise ValueError("Unknown mutation")
     integer(b["day"], 0)
     return inventory
+
+def frame_metadata(raw):
+    """Extract the canonical package array so repeated scans can share decoding."""
+    if raw.startswith(b'["scanner",'):
+        marker = b'"packages":['
+        start = raw.find(marker)
+        if start >= 0:
+            start += len(marker)
+            end = raw.find(b']', start)
+            if end >= 0:
+                # Package names and version text cannot contain brackets. If
+                # the envelope or any entry is invalid, normal validation fails.
+                envelope = raw[:start] + raw[end:]
+                entry = journal_value(envelope)
+                if (type(entry) is list and len(entry) >= 6 and entry[2] == "scan"
+                        and type(entry[4]) is dict and entry[4].get("packages") == []):
+                    return entry, envelope, raw[start:end]
+    return journal_value(raw), raw, None
+
+
+@lru_cache(maxsize=32768)
+def journal_package(fragment, legacy):
+    raw = b"{" + fragment + b"}"
+    item = journal_value(raw)
+    require(encode(item) == raw, "Noncanonical scan entry")
+    validated = validate("scan", {"day": 0, "packages": [item]}, legacy=legacy)
+    return next(iter(validated.items()))
+
+
+def frame_inventory(raw, legacy, previous):
+    if not raw:
+        return {}, []
+    require(raw.startswith(b"{") and raw.endswith(b"}"), "Invalid scan array")
+    entries = raw[1:-1].split(b"},{")
+    if previous is not None and len(previous) == len(entries):
+        # The previous accepted scan already proved uniqueness and validated
+        # identical entries. A reordered identity needs a complete replacement.
+        edits = ScanEdits()
+        for i, entry in enumerate(entries):
+            old = previous[i]
+            if entry == old:
+                continue
+            name, text = journal_package(entry, legacy)
+            if name != journal_package(old, legacy)[0]:
+                break
+            edits[name] = text
+        else:
+            return edits, entries
+    inventory = dict(journal_package(entry, legacy) for entry in entries)
+    require(len(inventory) == len(entries), "Duplicate package")
+    return inventory, entries
